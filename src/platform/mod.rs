@@ -179,6 +179,14 @@ pub fn cache_dirs() -> Vec<PathBuf> {
     normalized_unique(operations().cache_dirs())
 }
 
+/// Cache directories for the current platform that exist on this machine.
+pub fn existing_cache_dirs() -> Vec<PathBuf> {
+    cache_dirs()
+        .into_iter()
+        .filter(|directory| directory.is_dir())
+        .collect()
+}
+
 /// Log directories for the current platform (normalized, deduplicated).
 pub fn log_dirs() -> Vec<PathBuf> {
     normalized_unique(operations().log_dirs())
@@ -330,6 +338,29 @@ mod tests {
             let mut deduped = dirs.clone();
             deduped.dedup();
             assert_eq!(dirs, deduped);
+        }
+    }
+
+    #[test]
+    fn existing_cache_dirs_are_real_directories() {
+        for directory in existing_cache_dirs() {
+            assert!(directory.is_dir(), "{} must exist", directory.display());
+        }
+    }
+
+    #[test]
+    fn existing_cache_dirs_are_a_subset_of_discovered() {
+        let discovered = cache_dirs();
+        for directory in existing_cache_dirs() {
+            assert!(discovered.contains(&directory));
+        }
+    }
+
+    #[test]
+    fn cache_dirs_are_normalized() {
+        let ops = operations();
+        for directory in cache_dirs() {
+            assert_eq!(directory, ops.normalize_path(&directory));
         }
     }
 }
