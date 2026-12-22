@@ -1,8 +1,8 @@
-//! macOS-specific platform functionality for OpenCleaner.
+//! macOS-specific platform functionality for `OpenCleaner`.
 
-use crate::platform::{Platform, PlatformOperations, platform_name};
-use std::path::{Path, PathBuf};
+use crate::platform::PlatformOperations;
 use std::env;
+use std::path::{Path, PathBuf};
 
 /// macOS platform-specific operations.
 pub struct Macos;
@@ -67,22 +67,18 @@ impl PlatformOperations for Macos {
     }
 
     /// Normalize a macOS path.
-    fn normalize_path(path: &PathBuf) -> PathBuf {
+    fn normalize_path(path: &Path) -> PathBuf {
         // macOS paths are already normalized
-        path.clone()
+        path.to_path_buf()
     }
 
     /// Check if a path is a system directory that should be avoided.
-    fn is_system_dir(path: &PathBuf) -> bool {
-        let system_prefixes = [
-            "/System",
-            "/Library",
-            "/usr",
-            "/bin",
-            "/sbin",
-        ];
+    fn is_system_dir(path: &Path) -> bool {
+        let system_prefixes = ["/System", "/Library", "/usr", "/bin", "/sbin"];
 
-        system_prefixes.iter().any(|prefix| path.to_string_lossy().starts_with(prefix))
+        system_prefixes
+            .iter()
+            .any(|prefix| path.to_string_lossy().starts_with(prefix))
     }
 
     /// Get platform-specific permission requirements.

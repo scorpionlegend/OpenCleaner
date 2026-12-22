@@ -2,10 +2,10 @@
 //!
 //! This module defines the error types used throughout the crate.
 
-use std::fmt;
 use std::error::Error as StdError;
+use std::fmt;
 
-/// Error type for OpenCleaner operations.
+/// Error type for `OpenCleaner` operations.
 #[derive(Debug)]
 pub enum Error {
     /// Filesystem I/O error
@@ -81,5 +81,5 @@ impl From<&str> for Error {
 }
 
 /// Alias for `std::result::Result<T, Error>`, the standard result type for
-/// all OpenCleaner functions.
+/// all `OpenCleaner` functions.
 pub type Result<T> = std::result::Result<T, Error>;

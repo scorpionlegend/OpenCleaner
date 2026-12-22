@@ -1,4 +1,4 @@
-//! Configuration for OpenCleaner.
+//! Configuration for `OpenCleaner`.
 //!
 //! This module defines the configuration structures used engine operation.
 
@@ -79,8 +79,8 @@ fn default_false() -> bool {
     false
 }
 
-/// Overall OpenCleaner configuration.
-#[derive(Debug, Clone, Deserialize)]
+/// Overall `OpenCleaner` configuration.
+#[derive(Debug, Clone, Deserialize, Default)]
 pub struct OpenCleanerConfig {
     /// Cleaning configuration
     #[serde(default)]
@@ -94,7 +94,7 @@ pub struct OpenCleanerConfig {
 }
 
 /// Platform-specific configuration.
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Debug, Clone, Deserialize, Default)]
 pub struct PlatformConfig {
     /// Temporary directory paths to consider for cleaning
     #[serde(default)]
@@ -133,26 +133,6 @@ impl Default for ScanConfig {
             max_depth: usize::MAX,
             follow_symlinks: false,
             exclusion_rules: vec![],
-        }
-    }
-}
-
-impl Default for OpenCleanerConfig {
-    fn default() -> Self {
-        OpenCleanerConfig {
-            cleaning: CleaningConfig::default(),
-            scanning: ScanConfig::default(),
-            platform: PlatformConfig::default(),
-        }
-    }
-}
-
-impl Default for PlatformConfig {
-    fn default() -> Self {
-        PlatformConfig {
-            temp_dirs: vec![],
-            cache_dirs: vec![],
-            log_dirs: vec![],
         }
     }
 }

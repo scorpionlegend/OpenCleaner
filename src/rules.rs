@@ -1,4 +1,4 @@
-//! Junk detection rules for OpenCleaner.
+//! Junk detection rules for `OpenCleaner`.
 //!
 //! This module provides rule-based junk detection capabilities.
 //! Detection combines predefined rules with file metadata analysis.
@@ -14,7 +14,7 @@ pub struct JunkRule {
     pub description: String,
     /// Whether the rule matches by file extension
     pub by_extension: bool,
-    /// The extension or pattern to match (if by_extension=true)
+    /// The extension or pattern to match (if `by_extension=true`)
     pub pattern: String,
     /// Minimum file size in bytes for the rule to apply
     pub min_size: u64,
@@ -99,12 +99,16 @@ impl RuleSet {
 
     /// Check if a file matches any rule in the set.
     pub fn matches_any(&self, path: &Path, file_size: u64) -> bool {
-        self.rules.iter().any(|rule| rule.applies_to(path, file_size))
+        self.rules
+            .iter()
+            .any(|rule| rule.applies_to(path, file_size))
     }
 
     /// Check if a file matches no rules (useful for exclusion).
     pub fn matches_none(&self, path: &Path, file_size: u64) -> bool {
-        self.rules.iter().all(|rule| !rule.applies_to(path, file_size))
+        self.rules
+            .iter()
+            .all(|rule| !rule.applies_to(path, file_size))
     }
 }
 
@@ -114,46 +118,22 @@ impl Default for RuleSet {
         let mut rules = RuleSet::new();
 
         // Temporary files
-        rules.add_rule(JunkRule::new(
-            "temp_files",
-            "Temporary files",
-            ".tmp",
-        ));
+        rules.add_rule(JunkRule::new("temp_files", "Temporary files", ".tmp"));
 
         // Cache files
-        rules.add_rule(JunkRule::new(
-            "cache_files",
-            "Cache files",
-            ".cache",
-        ));
+        rules.add_rule(JunkRule::new("cache_files", "Cache files", ".cache"));
 
         // Log files
-        rules.add_rule(JunkRule::new(
-            "log_files",
-            "Log files",
-            ".log",
-        ));
+        rules.add_rule(JunkRule::new("log_files", "Log files", ".log"));
 
         // Browser cache
-        rules.add_rule(JunkRule::new(
-            "browser_cache",
-            "Browser cache",
-            "cache",
-        ));
+        rules.add_rule(JunkRule::new("browser_cache", "Browser cache", "cache"));
 
         // Downloaded files
-        rules.add_rule(JunkRule::new(
-            "downloads",
-            "Downloaded files",
-            ".download",
-        ));
+        rules.add_rule(JunkRule::new("downloads", "Downloaded files", ".download"));
 
         // Thumbnail cache
-        rules.add_rule(JunkRule::new(
-            "thumbnails",
-            "Thumbnail cache",
-            ".thumbnail",
-        ));
+        rules.add_rule(JunkRule::new("thumbnails", "Thumbnail cache", ".thumbnail"));
 
         rules
     }
@@ -198,8 +178,6 @@ pub struct UsageInfo {
 impl FileMetadata {
     /// Create new file metadata from a path and metadata.
     pub fn from_path(path: &std::path::Path) -> std::io::Result<Self> {
-        use std::fs::Metadata;
-
         let metadata = path.metadata()?;
         let len = metadata.len();
         let modified = metadata.modified().ok();

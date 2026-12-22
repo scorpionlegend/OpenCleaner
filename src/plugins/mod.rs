@@ -1,4 +1,4 @@
-//! Native plugin architecture for OpenCleaner.
+//! Native plugin architecture for `OpenCleaner`.
 //!
 //! This module provides the framework for native plugin extensibility.
 //! Native plugins execute in-process and are not sandboxed.
@@ -69,14 +69,16 @@ pub struct PluginLoader;
 
 impl PluginLoader {
     /// Load a plugin from a shared library path.
-    pub fn load(path: &PathBuf) -> std::result::Result<Box<dyn NativePlugin>, Error> {
+    pub fn load(_path: &PathBuf) -> std::result::Result<Box<dyn NativePlugin>, Error> {
         // Platform-specific dynamic loading
         // This is a placeholder - actual implementation would use dlopen/LoadLibrary
-        Err(Error::Plugin("Plugin loading not yet implemented".to_string()))
+        Err(Error::Plugin(
+            "Plugin loading not yet implemented".to_string(),
+        ))
     }
 
     /// List available plugins in a directory.
-    pub fn discover(directory: &PathBuf) -> std::result::Result<Vec<PluginMetadata>, Error> {
+    pub fn discover(_directory: &PathBuf) -> std::result::Result<Vec<PluginMetadata>, Error> {
         // Scan directory for plugin libraries
         // This is a placeholder
         Ok(vec![])
@@ -116,7 +118,7 @@ impl PluginRegistry {
         let id = metadata.id.clone();
 
         if self.plugins.contains_key(&id) {
-            return Err(Error::Plugin(format!("Plugin already registered: {}", id)));
+            return Err(Error::Plugin(format!("Plugin already registered: {id}")));
         }
 
         self.plugins.insert(id.clone(), plugin);
@@ -126,8 +128,8 @@ impl PluginRegistry {
     }
 
     /// Get a registered plugin by ID.
-    pub fn get(&self, id: &str) -> Option<&Box<dyn NativePlugin>> {
-        self.plugins.get(id)
+    pub fn get(&self, id: &str) -> Option<&dyn NativePlugin> {
+        self.plugins.get(id).map(AsRef::as_ref)
     }
 
     /// Get plugin metadata by ID.
@@ -143,7 +145,7 @@ impl PluginRegistry {
     /// Unregister a plugin.
     pub fn unregister(&mut self, id: &str) -> std::result::Result<(), Error> {
         if !self.plugins.contains_key(id) {
-            return Err(Error::Plugin(format!("Plugin not registered: {}", id)));
+            return Err(Error::Plugin(format!("Plugin not registered: {id}")));
         }
 
         self.plugins.remove(id);
@@ -164,11 +166,11 @@ mod tests {
 
     #[test]
     fn test_registry_lifecycle() {
-        let mut registry = PluginRegistry::default();
-        assert!(registry.list_ids().is_empty());
+        let registry = PluginRegistry::default();
+        assert_eq!(registry.list_ids(), [] as [std::string::String; 0]);
 
         // Create mock plugin metadata
-        let metadata = PluginMetadata {
+        let _metadata = PluginMetadata {
             id: "test-plugin".to_string(),
             name: "Test Plugin".to_string(),
             version: "0.1.0".to_string(),
@@ -181,6 +183,6 @@ mod tests {
 
         // We can't easily create a full NativePlugin without FFI,
         // but we can test the registry structure
-        assert!(registry.list_ids().is_empty());
+        assert_eq!(registry.list_ids(), [] as [std::string::String; 0]);
     }
 }

@@ -1,10 +1,10 @@
-//! Engine core functionality for OpenCleaner.
+//! Engine core functionality for `OpenCleaner`.
 
-use crate::error::Error;
 use crate::config::OpenCleanerConfig;
+use crate::error::Error;
 use std::path::Path;
 
-/// The main OpenCleaner engine.
+/// The main `OpenCleaner` engine.
 ///
 /// orchestrates scanning and cleaning operations.
 pub struct Engine {
@@ -21,7 +21,7 @@ impl Engine {
     ///
     /// This is a stub implementation. Full scanning functionality
     /// will be implemented in Phase 5 - Scanning Engine.
-    pub fn scan_dir(&self, path: impl AsRef<Path>) -> Result<(), Error> {
+    pub fn scan_dir(&self, _path: impl AsRef<Path>) -> Result<(), Error> {
         // Stub: scan implementation will be added in Phase 5
         Ok(())
     }

@@ -1,14 +1,14 @@
-//! Platform-specific functionality for OpenCleaner.
+//! Platform-specific functionality for `OpenCleaner`.
 //!
 //! This module provides cross-platform abstractions for operating-system-specific
 //! functionality including path handling, directory discovery, and permission checks.
 
-pub mod windows;
 pub mod linux;
 pub mod macos;
+pub mod windows;
 
 use crate::error::Error;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 /// Platform detection.
 #[derive(Debug, Clone, PartialEq)]
@@ -57,18 +57,18 @@ pub trait PlatformOperations: Send + Sync {
     /// Discover log directories relevant for junk cleaning.
     fn log_dirs() -> Vec<PathBuf>;
     /// Handle platform-specific path operations.
-    fn normalize_path(path: &PathBuf) -> PathBuf;
+    fn normalize_path(path: &Path) -> PathBuf;
     /// Check if a path is a system directory that should be avoided.
-    fn is_system_dir(_path: &PathBuf) -> bool {
+    fn is_system_dir(_path: &Path) -> bool {
         false
     }
     /// Get platform-specific permission requirements.
     fn permission_requirements() -> Vec<&'static str>;
 }
 
-#[cfg(target_os = "windows")]
-pub use windows::*;
 #[cfg(target_os = "linux")]
 pub use linux::*;
 #[cfg(target_os = "macos")]
 pub use macos::*;
+#[cfg(target_os = "windows")]
+pub use windows::*;

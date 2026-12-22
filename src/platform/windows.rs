@@ -1,9 +1,8 @@
-//! Windows-specific platform functionality for OpenCleaner.
+//! Windows-specific platform functionality for `OpenCleaner`.
 
-use crate::platform::{Platform, PlatformOperations, platform_name};
-use std::path::{Path, PathBuf};
+use crate::platform::PlatformOperations;
 use std::env;
-use std::ffi::OsStr;
+use std::path::{Path, PathBuf};
 
 /// Windows platform-specific operations.
 pub struct Windows;
@@ -60,7 +59,12 @@ impl PlatformOperations for Windows {
 
         // %APPDATA%\..\Local\Microsoft\Windows\WER\ReportQueue
         if let Some(appdata) = env::var_os("APPDATA") {
-            dirs.push(PathBuf::from(appdata).join("Microsoft").join("Windows").join("WER"));
+            dirs.push(
+                PathBuf::from(appdata)
+                    .join("Microsoft")
+                    .join("Windows")
+                    .join("WER"),
+            );
         }
 
         // Event logs
@@ -70,14 +74,14 @@ impl PlatformOperations for Windows {
     }
 
     /// Normalize a Windows path.
-    fn normalize_path(path: &PathBuf) -> PathBuf {
+    fn normalize_path(path: &Path) -> PathBuf {
         // Convert forward slashes to backslashes, handle long paths, etc.
-        let display = path.to_string_lossy().replace("\\", "\\\\");
+        let display = path.to_string_lossy().replace('\\', "\\\\");
         Path::new(&display).to_path_buf()
     }
 
     /// Check if a path is a system directory that should be avoided.
-    fn is_system_dir(path: &PathBuf) -> bool {
+    fn is_system_dir(path: &Path) -> bool {
         // Check if path starts with system directories
         let system_prefixes = [
             "C:\\Windows",
@@ -85,7 +89,9 @@ impl PlatformOperations for Windows {
             "C:\\Program Files (x86)",
         ];
 
-        system_prefixes.iter().any(|prefix| path.to_string_lossy().starts_with(prefix))
+        system_prefixes
+            .iter()
+            .any(|prefix| path.to_string_lossy().starts_with(prefix))
     }
 
     /// Get platform-specific permission requirements.

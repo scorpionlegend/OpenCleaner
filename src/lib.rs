@@ -1,8 +1,8 @@
-//! OpenCleaner - Cross-platform, headless junk-cleaning engine written in Rust.
+//! `OpenCleaner` - Cross-platform, headless junk-cleaning engine written in Rust.
 //!
 //! # Overview
 //!
-//! OpenCleaner is a reusable library crate that other Rust applications can integrate
+//! `OpenCleaner` is a reusable library crate that other Rust applications can integrate
 //! to provide system cleaning, junk detection, storage analysis, and safe file removal.
 //!
 //! # Features
@@ -16,23 +16,22 @@
 //!
 //! # Quick Start
 //!
-//! ```
+//! ```no_run
 //! use opencleaner::Engine;
-//! use opencleaner::config::CleaningConfig;
+//! use opencleaner::config::OpenCleanerConfig;
 //!
 //! // Initialize the engine
 //! let engine = Engine::new(
-//!     CleaningConfig::default(),
+//!     OpenCleanerConfig::default(),
 //! ).expect("Failed to create engine");
 //!
 //! // Scan a directory for potential junk
-//! let scan_result = engine.scan_dir("/path/to/scan").expect("Scan failed");
-//! println!("Found {} potential junk items", scan_result.junk_count());
+//! engine.scan_dir("/path/to/scan").expect("Scan failed");
 //! ```
 //!
 //! # Safety
 //!
-//! OpenCleaner follows strict safety guidelines:
+//! `OpenCleaner` follows strict safety guidelines:
 //! - Never deletes files without explicit approval
 //! - Separates detection from deletion
 //! - Validates permissions before any operation
@@ -41,7 +40,9 @@
 #![deny(unsafe_code)]
 
 /// Minimum Supported Rust Version
-pub const MSRV: &str = "1.72";
+///
+/// Edition 2024 requires Rust 1.85.0 or newer.
+pub const MSRV: &str = "1.85";
 
 /// Project version
 pub const VERSION: &str = env!("CARGO_PKG_VERSION");
@@ -54,21 +55,15 @@ pub mod plugin_version {
     pub const MAX_SUPPORTED: u32 = 2;
 }
 
+pub mod config;
+pub mod engine;
 /// Module declarations
 pub mod error;
-pub mod config;
-pub mod rules;
-pub mod engine;
 pub mod platform;
 pub mod plugins;
+pub mod rules;
 
-pub use engine::*;
 pub use config::*;
-pub use rules::*;
+pub use engine::*;
 pub use platform::*;
-
-mod private {
-    /// Private marker trait to prevent external implementation
-    pub trait Sealed {}
-    impl Sealed for crate::engine::Engine {}
-}
+pub use rules::*;

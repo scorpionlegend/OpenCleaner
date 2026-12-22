@@ -1,0 +1,4 @@
+# OpenCleaner clippy configuration.
+# See https://doc.rust-lang.org/clippy/configuration.html for option documentation.
+msrv = "1.85"
+avoid-breaking-exported-api = true

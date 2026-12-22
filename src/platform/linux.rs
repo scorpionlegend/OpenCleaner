@@ -1,8 +1,8 @@
-//! Linux-specific platform functionality for OpenCleaner.
+//! Linux-specific platform functionality for `OpenCleaner`.
 
-use crate::platform::{Platform, PlatformOperations, platform_name};
-use std::path::{Path, PathBuf};
+use crate::platform::PlatformOperations;
 use std::env;
+use std::path::{Path, PathBuf};
 
 /// Linux platform-specific operations.
 pub struct Linux;
@@ -53,36 +53,27 @@ impl PlatformOperations for Linux {
 
     /// Discover log directories relevant for junk cleaning on Linux.
     fn log_dirs() -> Vec<PathBuf> {
-        let mut dirs = Vec::new();
-
-        // System log directories
-        dirs.push(PathBuf::from("/var/log"));
-
-        // /run/log (runtime logs)
-        dirs.push(PathBuf::from("/run/log"));
-
-        dirs
+        vec![
+            // System log directories
+            PathBuf::from("/var/log"),
+            // /run/log (runtime logs)
+            PathBuf::from("/run/log"),
+        ]
     }
 
     /// Normalize a Linux path.
-    fn normalize_path(path: &PathBuf) -> PathBuf {
+    fn normalize_path(path: &Path) -> PathBuf {
         // Linux paths are already normalized
-        path.clone()
+        path.to_path_buf()
     }
 
     /// Check if a path is a system directory that should be avoided.
-    fn is_system_dir(path: &PathBuf) -> bool {
-        let system_prefixes = [
-            "/bin",
-            "/sbin",
-            "/usr",
-            "/etc",
-            "/var",
-            "/proc",
-            "/sys",
-        ];
+    fn is_system_dir(path: &Path) -> bool {
+        let system_prefixes = ["/bin", "/sbin", "/usr", "/etc", "/var", "/proc", "/sys"];
 
-        system_prefixes.iter().any(|prefix| path.to_string_lossy().starts_with(prefix))
+        system_prefixes
+            .iter()
+            .any(|prefix| path.to_string_lossy().starts_with(prefix))
     }
 
     /// Get platform-specific permission requirements.
