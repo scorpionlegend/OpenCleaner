@@ -1,0 +1,10 @@
+[package]
+name = "opencleaner"
+version = "0.1.0"
+edition = "2024"
+
+[lib]
+name = "opencleaner"
+path = "src/lib.rs"
+
+[dependencies]

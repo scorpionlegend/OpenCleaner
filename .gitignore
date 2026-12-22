@@ -1,0 +1,18 @@
+# Cargo default ignores
+/target
+/Cargo.lock
+
+# Visual Studio Code
+.vscode/
+
+# IDE
+*.swp
+*.swo
+*~
+
+# OS generated files
+.DS_Store
+Thumbs.db
+
+# OpenCleaner specific
+*.log

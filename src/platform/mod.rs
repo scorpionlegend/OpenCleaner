@@ -1,0 +1,74 @@
+//! Platform-specific functionality for OpenCleaner.
+//!
+//! This module provides cross-platform abstractions for operating-system-specific
+//! functionality including path handling, directory discovery, and permission checks.
+
+pub mod windows;
+pub mod linux;
+pub mod macos;
+
+use crate::error::Error;
+use std::path::PathBuf;
+
+/// Platform detection.
+#[derive(Debug, Clone, PartialEq)]
+pub enum Platform {
+    /// Windows operating system
+    Windows,
+    /// Linux operating system
+    Linux,
+    /// macOS operating system
+    Macos,
+}
+
+/// Current platform detection.
+pub fn current_platform() -> Result<Platform> {
+    #[cfg(target_os = "windows")]
+    return Ok(Platform::Windows);
+    #[cfg(target_os = "linux")]
+    return Ok(Platform::Linux);
+    #[cfg(target_os = "macos")]
+    return Ok(Platform::Macos);
+    #[cfg(not(any(target_os = "windows", target_os = "linux", target_os = "macos")))]
+    {
+        Err(Error::Platform(format!(
+            "Unsupported platform: {}",
+            std::env::consts::OS
+        )))
+    }
+}
+
+/// Get the platform name as a string.
+pub fn platform_name() -> &'static str {
+    match current_platform() {
+        Ok(Platform::Windows) => "windows",
+        Ok(Platform::Linux) => "linux",
+        Ok(Platform::Macos) => "macos",
+        Err(_) => "unknown",
+    }
+}
+
+/// Trait for platform-specific operations.
+pub trait PlatformOperations: Send + Sync {
+    /// Discover temporary directories relevant for junk cleaning.
+    fn temp_dirs() -> Vec<PathBuf>;
+    /// Discover cache directories relevant for junk cleaning.
+    fn cache_dirs() -> Vec<PathBuf>;
+    /// Discover log directories relevant for junk cleaning.
+    fn log_dirs() -> Vec<PathBuf>;
+    /// Handle platform-specific path operations.
+    fn normalize_path(path: &PathBuf) -> PathBuf;
+    /// Check if a path is a system directory that should be avoided.
+    fn is_system_dir(_path: &PathBuf) -> bool {
+        false
+    }
+    /// Get platform-specific permission requirements.
+    fn permission_requirements() -> Vec<&'static str>;
+}
+
+#[cfg(target_os = "windows")]
+pub use windows::*;
+#[cfg(target_os = "linux")]
+pub use linux::*;
+#[cfg(target_os = "macos")]
+pub use macos::*;
