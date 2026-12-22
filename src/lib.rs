@@ -54,6 +54,7 @@
 //! ├── diagnostics  logging/diagnostics records, sinks and the diag! macro
 //! ├── engine       engine state, builder and runtime configuration
 //! ├── error        error type, Result alias and I/O context helper
+//! ├── model        shared data structures (junk items, scan and clean results)
 //! ├── platform     OS abstraction: windows, linux, macos
 //! ├── plugins      native plugin API, loader and registry
 //! └── rules        junk detection rules and file metadata
@@ -97,6 +98,7 @@ pub mod config;
 pub mod diagnostics;
 pub mod engine;
 pub mod error;
+pub mod model;
 pub mod platform;
 pub mod plugins;
 pub mod rules;
@@ -104,6 +106,7 @@ pub mod rules;
 pub use config::*;
 pub use engine::*;
 pub use error::{Error, IoResultExt, Result};
+pub use model::*;
 pub use platform::*;
 pub use rules::*;
 

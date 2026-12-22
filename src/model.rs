@@ -1,0 +1,383 @@
+//! Shared data structures used across the engine, scanner, cleaner and plugins.
+//!
+//! These types form the common vocabulary of the crate: detection produces
+//! [`JunkItem`]s collected in a [`ScanResult`], and cleaning produces a
+//! [`CleaningReport`].
+
+use crate::rules::FileMetadata;
+use std::path::{Path, PathBuf};
+
+/// How confident the detection engine is that an item is junk.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub enum DetectionConfidence {
+    /// Uncertain; requires user review.
+    Low,
+    /// Matches a weaker rule or metadata pattern.
+    Medium,
+    /// Matches a strong rule.
+    High,
+}
+
+impl DetectionConfidence {
+    /// Short lowercase label, e.g. `"high"`.
+    pub fn label(self) -> &'static str {
+        match self {
+            DetectionConfidence::Low => "low",
+            DetectionConfidence::Medium => "medium",
+            DetectionConfidence::High => "high",
+        }
+    }
+}
+
+/// Category of detected junk.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[non_exhaustive]
+pub enum JunkCategory {
+    /// Temporary files.
+    Temporary,
+    /// Cache files.
+    Cache,
+    /// Log files.
+    Log,
+    /// Files left behind by applications.
+    ApplicationLeftover,
+    /// Residual data of removed software.
+    Residual,
+    /// Anything not covered by the other categories.
+    Other,
+}
+
+impl JunkCategory {
+    /// Short lowercase label, e.g. `"cache"`.
+    pub fn label(self) -> &'static str {
+        match self {
+            JunkCategory::Temporary => "temporary",
+            JunkCategory::Cache => "cache",
+            JunkCategory::Log => "log",
+            JunkCategory::ApplicationLeftover => "application-leftover",
+            JunkCategory::Residual => "residual",
+            JunkCategory::Other => "other",
+        }
+    }
+}
+
+/// A file or directory identified as potential junk.
+///
+/// A `JunkItem` never implies deletion: detection is separate from cleaning,
+/// and removal requires explicit approval.
+#[derive(Debug, Clone)]
+pub struct JunkItem {
+    path: PathBuf,
+    category: JunkCategory,
+    confidence: DetectionConfidence,
+    reason: String,
+    size: u64,
+}
+
+impl JunkItem {
+    /// Create a junk item without size information.
+    pub fn new(
+        path: impl Into<PathBuf>,
+        category: JunkCategory,
+        confidence: DetectionConfidence,
+        reason: impl Into<String>,
+    ) -> Self {
+        JunkItem {
+            path: path.into(),
+            category,
+            confidence,
+            reason: reason.into(),
+            size: 0,
+        }
+    }
+
+    /// Set the item's size in bytes.
+    #[must_use]
+    pub fn with_size(mut self, size: u64) -> Self {
+        self.size = size;
+        self
+    }
+
+    /// The item's path.
+    pub fn path(&self) -> &Path {
+        &self.path
+    }
+
+    /// The item's category.
+    pub fn category(&self) -> JunkCategory {
+        self.category
+    }
+
+    /// The detection confidence.
+    pub fn confidence(&self) -> DetectionConfidence {
+        self.confidence
+    }
+
+    /// Human-readable reason for the classification.
+    pub fn reason(&self) -> &str {
+        &self.reason
+    }
+
+    /// The item's size in bytes (0 if unknown).
+    pub fn size(&self) -> u64 {
+        self.size
+    }
+
+    /// The item's file metadata, when it can be read.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the metadata cannot be read.
+    pub fn metadata(&self) -> crate::error::Result<FileMetadata> {
+        FileMetadata::from_path(&self.path)
+    }
+}
+
+/// Outcome of a scan.
+#[derive(Debug, Default)]
+pub struct ScanResult {
+    items: Vec<JunkItem>,
+    scanned_entries: u64,
+    errors: Vec<(PathBuf, String)>,
+}
+
+impl ScanResult {
+    /// Create an empty scan result.
+    pub fn new() -> Self {
+        ScanResult::default()
+    }
+
+    /// Add a detected item.
+    pub fn push(&mut self, item: JunkItem) {
+        self.items.push(item);
+    }
+
+    /// Record that `count` entries were visited.
+    pub fn record_scanned(&mut self, count: u64) {
+        self.scanned_entries += count;
+    }
+
+    /// Record an error encountered while scanning `path`.
+    pub fn record_error(&mut self, path: impl Into<PathBuf>, message: impl Into<String>) {
+        self.errors.push((path.into(), message.into()));
+    }
+
+    /// The detected items.
+    pub fn items(&self) -> &[JunkItem] {
+        &self.items
+    }
+
+    /// Number of detected items.
+    pub fn junk_count(&self) -> usize {
+        self.items.len()
+    }
+
+    /// Total size of all detected items in bytes.
+    pub fn total_size(&self) -> u64 {
+        self.items.iter().map(JunkItem::size).sum()
+    }
+
+    /// Number of entries visited during the scan.
+    pub fn scanned_entries(&self) -> u64 {
+        self.scanned_entries
+    }
+
+    /// Errors encountered during the scan.
+    pub fn errors(&self) -> &[(PathBuf, String)] {
+        &self.errors
+    }
+
+    /// Whether nothing was detected.
+    pub fn is_empty(&self) -> bool {
+        self.items.is_empty()
+    }
+}
+
+/// Progress of an in-flight scan.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct ScanProgress {
+    /// Entries visited so far.
+    pub scanned: u64,
+    /// Items matched so far.
+    pub matched: u64,
+    /// Bytes of matched items so far.
+    pub bytes: u64,
+}
+
+/// A single cleaned (or, in dry-run mode, simulated) item.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CleanedItem {
+    /// Path that was (or would be) removed.
+    pub path: PathBuf,
+    /// Size in bytes.
+    pub size: u64,
+}
+
+/// Why an approved item could not be cleaned.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CleaningFailure {
+    /// Path that could not be cleaned.
+    pub path: PathBuf,
+    /// Reason for the failure.
+    pub reason: String,
+}
+
+/// Outcome of a cleaning pass.
+#[derive(Debug, Default)]
+pub struct CleaningReport {
+    removed: Vec<CleanedItem>,
+    skipped: u64,
+    failures: Vec<CleaningFailure>,
+    dry_run: bool,
+}
+
+impl CleaningReport {
+    /// Create an empty report. `dry_run` records whether removals were only
+    /// simulated.
+    pub fn new(dry_run: bool) -> Self {
+        CleaningReport {
+            dry_run,
+            ..CleaningReport::default()
+        }
+    }
+
+    /// Record a removed (or simulated) item.
+    pub fn push_removed(&mut self, item: CleanedItem) {
+        self.removed.push(item);
+    }
+
+    /// Record a failed removal.
+    pub fn push_failure(&mut self, failure: CleaningFailure) {
+        self.failures.push(failure);
+    }
+
+    /// Record `count` skipped items (not approved, excluded, ...).
+    pub fn record_skipped(&mut self, count: u64) {
+        self.skipped += count;
+    }
+
+    /// The removed (or simulated) items.
+    pub fn removed(&self) -> &[CleanedItem] {
+        &self.removed
+    }
+
+    /// Number of removed items.
+    pub fn items_removed(&self) -> usize {
+        self.removed.len()
+    }
+
+    /// Total bytes freed (or that would be freed).
+    pub fn space_freed(&self) -> u64 {
+        self.removed.iter().map(|item| item.size).sum()
+    }
+
+    /// Number of skipped items.
+    pub fn skipped(&self) -> u64 {
+        self.skipped
+    }
+
+    /// Failed removals.
+    pub fn failures(&self) -> &[CleaningFailure] {
+        &self.failures
+    }
+
+    /// Whether the report describes a dry run.
+    pub fn is_dry_run(&self) -> bool {
+        self.dry_run
+    }
+
+    /// Human-readable summary.
+    pub fn summary(&self) -> String {
+        format!(
+            "{} {} items ({} bytes), {} skipped, {} failed",
+            if self.dry_run {
+                "would remove"
+            } else {
+                "removed"
+            },
+            self.items_removed(),
+            self.space_freed(),
+            self.skipped,
+            self.failures.len()
+        )
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn confidence_and_category_are_ordered_and_labelled() {
+        assert!(DetectionConfidence::Low < DetectionConfidence::Medium);
+        assert!(DetectionConfidence::Medium < DetectionConfidence::High);
+        assert_eq!(DetectionConfidence::High.label(), "high");
+        assert_eq!(JunkCategory::Cache.label(), "cache");
+    }
+
+    #[test]
+    fn scan_result_aggregates_items() {
+        let mut result = ScanResult::new();
+        assert!(result.is_empty());
+
+        result.push(
+            JunkItem::new(
+                "/tmp/a.tmp",
+                JunkCategory::Temporary,
+                DetectionConfidence::High,
+                "temporary file",
+            )
+            .with_size(100),
+        );
+        result.push(
+            JunkItem::new(
+                "/tmp/b.log",
+                JunkCategory::Log,
+                DetectionConfidence::Medium,
+                "log file",
+            )
+            .with_size(50),
+        );
+        result.record_scanned(10);
+        result.record_error("/tmp/locked", "permission denied");
+
+        assert_eq!(result.junk_count(), 2);
+        assert_eq!(result.total_size(), 150);
+        assert_eq!(result.scanned_entries(), 10);
+        assert_eq!(result.errors().len(), 1);
+        assert!(!result.is_empty());
+    }
+
+    #[test]
+    fn cleaning_report_tracks_removals_and_failures() {
+        let mut report = CleaningReport::new(true);
+        report.push_removed(CleanedItem {
+            path: PathBuf::from("/tmp/a.tmp"),
+            size: 100,
+        });
+        report.push_failure(CleaningFailure {
+            path: PathBuf::from("/tmp/locked"),
+            reason: "file locked".to_string(),
+        });
+        report.record_skipped(3);
+
+        assert!(report.is_dry_run());
+        assert_eq!(report.items_removed(), 1);
+        assert_eq!(report.space_freed(), 100);
+        assert_eq!(report.skipped(), 3);
+        assert_eq!(report.failures().len(), 1);
+        assert!(report.summary().starts_with("would remove 1 items"));
+    }
+
+    #[test]
+    fn default_scan_progress_is_zero() {
+        assert_eq!(
+            ScanProgress::default(),
+            ScanProgress {
+                scanned: 0,
+                matched: 0,
+                bytes: 0
+            }
+        );
+    }
+}

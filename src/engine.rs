@@ -3,6 +3,7 @@
 use crate::config::{CleaningConfig, OpenCleanerConfig, ScanConfig};
 use crate::diagnostics::{Diagnostics, Level};
 use crate::error::Error;
+use crate::model::{CleaningReport, ScanResult};
 use crate::platform::{Platform, current_platform, platform_name};
 use crate::plugins::PluginRegistry;
 use crate::rules::RuleSet;
@@ -126,9 +127,15 @@ impl Engine {
     /// # Errors
     ///
     /// Currently never fails; will report I/O errors once implemented.
-    pub fn scan_dir(&self, _path: impl AsRef<Path>) -> Result<(), Error> {
+    pub fn scan_dir(&self, _path: impl AsRef<Path>) -> Result<ScanResult, Error> {
         // Stub: scan implementation will be added in Phase 5
-        Ok(())
+        crate::diag!(
+            self.diagnostics,
+            Level::Debug,
+            "engine",
+            "scan requested (not implemented yet)"
+        );
+        Ok(ScanResult::new())
     }
 
     /// Perform approved cleaning operations.
@@ -139,9 +146,15 @@ impl Engine {
     /// # Errors
     ///
     /// Currently never fails; will report permission and I/O errors once implemented.
-    pub fn clean_approved(&self) -> Result<(), Error> {
+    pub fn clean_approved(&self) -> Result<CleaningReport, Error> {
         // Stub: cleaning implementation will be added in Phase 6
-        Ok(())
+        crate::diag!(
+            self.diagnostics,
+            Level::Debug,
+            "engine",
+            "cleaning requested (not implemented yet)"
+        );
+        Ok(CleaningReport::new(self.is_dry_run()))
     }
 
     /// Get the active configuration.
@@ -580,5 +593,20 @@ mod tests {
     fn default_engine_has_no_output() {
         let engine = Engine::with_defaults().expect("engine initializes");
         assert!(!engine.diagnostics().enabled(Level::Error));
+    }
+
+    #[test]
+    fn scan_and_clean_stubs_return_shared_results() {
+        let engine = Engine::with_defaults().expect("engine initializes");
+
+        let scan = engine.scan_dir(".").expect("stub scan never fails");
+        assert!(scan.is_empty());
+        assert_eq!(scan.junk_count(), 0);
+        assert_eq!(scan.total_size(), 0);
+
+        let report = engine.clean_approved().expect("stub cleaning never fails");
+        assert!(report.is_dry_run(), "report must reflect dry-run default");
+        assert_eq!(report.items_removed(), 0);
+        assert_eq!(report.space_freed(), 0);
     }
 }
