@@ -51,6 +51,7 @@
 //! ```text
 //! opencleaner
 //! ├── config       configuration types, defaults and validation
+//! ├── detection    consolidated detector producing categorized detections
 //! ├── diagnostics  logging/diagnostics records, sinks and the diag! macro
 //! ├── engine       engine state, builder and runtime configuration
 //! ├── error        error type, Result alias and I/O context helper
@@ -95,6 +96,7 @@ pub mod plugin_version {
 
 /// Module declarations
 pub mod config;
+pub mod detection;
 pub mod diagnostics;
 pub mod engine;
 pub mod error;
@@ -104,6 +106,7 @@ pub mod plugins;
 pub mod rules;
 
 pub use config::*;
+pub use detection::*;
 pub use engine::*;
 pub use error::{Error, IoResultExt, Result};
 pub use model::*;
