@@ -8,7 +8,7 @@
 //! must present for approval.
 
 use crate::model::{DetectionConfidence, JunkCategory};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 /// What a rule matches against.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -328,6 +328,8 @@ pub struct MetadataAnalysis {
     pub cache: bool,
     /// Whether the entry looks like a log file.
     pub log: bool,
+    /// Kind of application data directory the entry lives in, if any.
+    pub leftover: Option<LeftoverKind>,
 }
 
 /// Classification of a file extension.
@@ -754,6 +756,145 @@ fn log_name_reason(name: &str) -> Option<&'static str> {
     None
 }
 
+/// Kind of application data a leftover lives in.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum LeftoverKind {
+    /// Configuration.
+    Config,
+    /// Cache.
+    Cache,
+    /// Application data.
+    Data,
+    /// Logs.
+    Logs,
+}
+
+impl LeftoverKind {
+    /// Short lowercase label.
+    pub fn label(self) -> &'static str {
+        match self {
+            LeftoverKind::Config => "config",
+            LeftoverKind::Cache => "cache",
+            LeftoverKind::Data => "data",
+            LeftoverKind::Logs => "logs",
+        }
+    }
+}
+
+/// Evidence that a path belongs to an application's data directory.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LeftoverInfo {
+    /// Confidence that this is a *leftover*. Always low for now: a path
+    /// alone cannot prove the application is uninstalled.
+    pub confidence: DetectionConfidence,
+    /// Kind of application data.
+    pub kind: LeftoverKind,
+    /// Application name derived from the first directory below the root.
+    pub application: Option<String>,
+    /// Reasons supporting the classification.
+    pub reasons: Vec<String>,
+}
+
+/// Identify a path as living in an application data directory.
+///
+/// This is evidence, not proof: a path below `%APPDATA%` or `~/.config` may
+/// belong to an installed application. Confirming a leftover requires
+/// checking that the application is no longer installed, so confidence is
+/// low. The result is a hint for the cleaning API.
+pub fn identify_leftover(path: &std::path::Path) -> Option<LeftoverInfo> {
+    classify_under_roots(path, &application_roots())
+}
+
+/// Application data roots for the current user and platform.
+fn application_roots() -> Vec<(PathBuf, LeftoverKind)> {
+    let mut roots = Vec::new();
+
+    for (variable, kind) in [
+        ("APPDATA", LeftoverKind::Config),
+        ("LOCALAPPDATA", LeftoverKind::Data),
+        ("PROGRAMDATA", LeftoverKind::Data),
+    ] {
+        if let Some(directory) = env_path(variable) {
+            roots.push((directory, kind));
+        }
+    }
+
+    if let Some(home) = env_path("HOME") {
+        for (relative, kind) in [
+            (".config", LeftoverKind::Config),
+            (".cache", LeftoverKind::Cache),
+            (".local/share", LeftoverKind::Data),
+            (".local/state", LeftoverKind::Logs),
+            ("Library/Application Support", LeftoverKind::Data),
+            ("Library/Caches", LeftoverKind::Cache),
+            ("Library/Preferences", LeftoverKind::Config),
+            ("Library/Logs", LeftoverKind::Logs),
+        ] {
+            roots.push((home.join(relative), kind));
+        }
+    }
+
+    roots
+}
+
+/// Classify `path` against explicit roots.
+///
+/// The root list is a parameter so the logic is host-independent and testable.
+fn classify_under_roots(
+    path: &std::path::Path,
+    roots: &[(PathBuf, LeftoverKind)],
+) -> Option<LeftoverInfo> {
+    for (root, kind) in roots {
+        let Ok(relative) = path.strip_prefix(root) else {
+            continue;
+        };
+
+        // Walk the relative components: `..` or an unexpected root/prefix
+        // means the path escapes the root.
+        let mut application: Option<String> = None;
+        for component in relative.components() {
+            match component {
+                std::path::Component::Normal(name) => {
+                    if application.is_none() {
+                        application = Some(name.to_string_lossy().into_owned());
+                    }
+                }
+                std::path::Component::CurDir => {}
+                _ => return None,
+            }
+        }
+
+        // The root itself is not an application directory.
+        let Some(application) = application else {
+            continue;
+        };
+
+        // Temporary directories are handled by temporary identification.
+        if application.eq_ignore_ascii_case("temp") || application.eq_ignore_ascii_case("tmp") {
+            continue;
+        }
+
+        return Some(LeftoverInfo {
+            confidence: DetectionConfidence::Low,
+            kind: *kind,
+            application: Some(application.clone()),
+            reasons: vec![format!(
+                "inside application {} directory `{}` for `{application}`",
+                kind.label(),
+                root.display()
+            )],
+        });
+    }
+
+    None
+}
+
+/// Read an environment variable as a path.
+fn env_path(variable: &str) -> Option<PathBuf> {
+    std::env::var_os(variable).map(PathBuf::from)
+}
+
 /// Usage/access information for a file.
 #[derive(Debug, Clone, Default)]
 pub struct UsageInfo {
@@ -846,6 +987,14 @@ impl FileMetadata {
         identify_log(&self.path)
     }
 
+    /// Evidence that this entry lives in an application data directory.
+    ///
+    /// The result is a hint for the cleaning API; nothing is deleted and the
+    /// application may still be installed.
+    pub fn identify_leftover(&self) -> Option<LeftoverInfo> {
+        identify_leftover(&self.path)
+    }
+
     /// Derive the analysis facts used by detection.
     pub fn analyze(&self) -> MetadataAnalysis {
         MetadataAnalysis {
@@ -860,6 +1009,7 @@ impl FileMetadata {
             temporary: identify_temporary(&self.path).is_some(),
             cache: identify_cache(&self.path).is_some(),
             log: identify_log(&self.path).is_some(),
+            leftover: identify_leftover(&self.path).map(|info| info.kind),
         }
     }
 }
@@ -1423,5 +1573,94 @@ mod tests {
         assert!(metadata.analyze().log);
 
         std::fs::remove_dir_all(&base).expect("cleanup");
+    }
+
+    fn synthetic_roots() -> Vec<(PathBuf, LeftoverKind)> {
+        vec![
+            (PathBuf::from("/fake/home/.config"), LeftoverKind::Config),
+            (PathBuf::from("/fake/home/.cache"), LeftoverKind::Cache),
+            (
+                PathBuf::from("/fake/home/Library/Application Support"),
+                LeftoverKind::Data,
+            ),
+        ]
+    }
+
+    #[test]
+    fn leftover_classification_reports_app_and_kind() {
+        let roots = synthetic_roots();
+
+        let config = classify_under_roots(
+            Path::new("/fake/home/.config/SomeApp/settings.json"),
+            &roots,
+        )
+        .expect("identified");
+        assert_eq!(config.kind, LeftoverKind::Config);
+        assert_eq!(config.application.as_deref(), Some("SomeApp"));
+        assert_eq!(
+            config.confidence,
+            DetectionConfidence::Low,
+            "a path alone cannot prove an application is uninstalled"
+        );
+
+        let cache = classify_under_roots(Path::new("/fake/home/.cache/SomeApp/data"), &roots)
+            .expect("identified");
+        assert_eq!(cache.kind, LeftoverKind::Cache);
+
+        let data = classify_under_roots(
+            Path::new("/fake/home/Library/Application Support/SomeApp/db"),
+            &roots,
+        )
+        .expect("identified");
+        assert_eq!(data.kind, LeftoverKind::Data);
+    }
+
+    #[test]
+    fn leftover_root_itself_is_not_a_leftover() {
+        let roots = synthetic_roots();
+        assert!(classify_under_roots(Path::new("/fake/home/.config"), &roots).is_none());
+    }
+
+    #[test]
+    fn temp_directories_are_not_leftovers() {
+        let roots = synthetic_roots();
+        assert!(classify_under_roots(Path::new("/fake/home/.config/Temp/data"), &roots).is_none());
+        assert!(classify_under_roots(Path::new("/fake/home/.cache/tmp/x"), &roots).is_none());
+    }
+
+    #[test]
+    fn unrelated_paths_are_not_leftovers() {
+        let roots = synthetic_roots();
+
+        assert!(classify_under_roots(Path::new("/fake/home/projects/x"), &roots).is_none());
+        assert!(classify_under_roots(Path::new("/fake/home/.config-other/x"), &roots).is_none());
+        assert!(
+            classify_under_roots(
+                &Path::new("/fake/home/.config").join("..").join("x"),
+                &roots
+            )
+            .is_none()
+        );
+    }
+
+    #[cfg(target_os = "windows")]
+    #[test]
+    fn real_appdata_path_is_identified() {
+        if let Some(appdata) = env_path("APPDATA") {
+            let path = appdata.join("OpenCleanerTestApp").join("settings.json");
+            let info = identify_leftover(&path).expect("identified");
+            assert_eq!(info.kind, LeftoverKind::Config);
+            assert_eq!(info.application.as_deref(), Some("OpenCleanerTestApp"));
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn real_home_config_path_is_identified() {
+        if let Some(home) = env_path("HOME") {
+            let path = home.join(".config").join("opencleaner-test-app");
+            let info = identify_leftover(&path).expect("identified");
+            assert_eq!(info.kind, LeftoverKind::Config);
+        }
     }
 }
