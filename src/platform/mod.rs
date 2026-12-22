@@ -22,7 +22,7 @@ pub enum Platform {
 }
 
 /// Current platform detection.
-pub fn current_platform() -> Result<Platform> {
+pub fn current_platform() -> std::result::Result<Platform, Error> {
     #[cfg(target_os = "windows")]
     return Ok(Platform::Windows);
     #[cfg(target_os = "linux")]

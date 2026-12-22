@@ -40,69 +40,6 @@
 #![deny(missing_docs)]
 #![deny(unsafe_code)]
 
-/// Module for platform-specific functionality.
-pub mod platform;
-
-/// Module for engine core functionality.
-pub mod engine;
-
-/// Module for junk detection rules and analysis.
-pub mod rules;
-
-/// Module for configuration management.
-pub mod config;
-
-/// Module for plugin architecture.
-pub mod plugins;
-
-/// Result type used throughout the crate.
-pub type Result<T> = std::result::Result<T, Error>;
-
-/// Error type for OpenCleaner operations.
-#[derive(Debug)]
-pub enum Error {
-    /// Filesystem operation error
-    Io(std::io::Error),
-    /// Configuration error
-    Config(String),
-    /// Detection error
-    Detection(String),
-    /// Plugin error
-    Plugin(String),
-    /// Operation not approved
-    NotApproved(String),
-    /// Unknown error
-    Unknown(String),
-}
-
-impl std::fmt::Display for Error {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        match self {
-            Error::Io(err) => write!(f, "IO error: {err}"),
-            Error::Config(msg) => write!(f, "Configuration error: {msg}"),
-            Error::Detection(msg) => write!(f, "Detection error: {msg}"),
-            Error::Plugin(msg) => write!(f, "Plugin error: {msg}"),
-            Error::NotApproved(msg) => write!(f, "Operation not approved: {msg}"),
-            Error::Unknown(msg) => write!(f, "Unknown error: {msg}"),
-        }
-    }
-}
-
-impl std::error::Error for Error {
-    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
-        match self {
-            Error::Io(err) => Some(err),
-            _ => None,
-        }
-    }
-}
-
-impl From<std::io::Error> for Error {
-    fn from(err: std::io::Error) -> Self {
-        Error::Io(err)
-    }
-}
-
 /// Minimum Supported Rust Version
 pub const MSRV: &str = "1.72";
 
@@ -116,6 +53,14 @@ pub mod plugin_version {
     /// Maximum supported plugin API version (for backward compatibility)
     pub const MAX_SUPPORTED: u32 = 2;
 }
+
+/// Module declarations
+pub mod error;
+pub mod config;
+pub mod rules;
+pub mod engine;
+pub mod platform;
+pub mod plugins;
 
 pub use engine::*;
 pub use config::*;

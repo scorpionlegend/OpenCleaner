@@ -33,11 +33,11 @@ pub trait NativePlugin: Send + Sync + 'static {
     /// Get the plugin's metadata.
     fn metadata(&self) -> &PluginMetadata;
     /// Initialize the plugin.
-    fn initialize(&mut self) -> Result<()>;
+    fn initialize(&mut self) -> std::result::Result<(), Error>;
     /// Clean up plugin resources.
-    fn cleanup(&mut self) -> Result<()>;
+    fn cleanup(&mut self) -> std::result::Result<(), Error>;
     /// Handle a cleaning operation.
-    fn handle_operation(&self, _operation: PluginOperation) -> Result<()>;
+    fn handle_operation(&self, _operation: PluginOperation) -> std::result::Result<(), Error>;
 }
 
 /// Types of plugin operations.
@@ -45,17 +45,22 @@ pub trait NativePlugin: Send + Sync + 'static {
 pub enum PluginOperation {
     /// Scan a directory for potential junk
     ScanDirectory {
+        /// Path to scan
         path: PathBuf,
+        /// Scan configuration
         config: crate::config::ScanConfig,
     },
     /// Perform a cleaning operation
     Cleanup {
+        /// Path to clean
         path: PathBuf,
+        /// Whether the operation was approved
         approved: bool,
     },
     /// Get plugin status
     Status,
     /// Custom operation (plugin-specific)
+    /// Custom plugin-defined operation
     Custom(String),
 }
 
@@ -64,28 +69,28 @@ pub struct PluginLoader;
 
 impl PluginLoader {
     /// Load a plugin from a shared library path.
-    pub fn load(path: &PathBuf) -> Result<Box<dyn NativePlugin>> {
+    pub fn load(path: &PathBuf) -> std::result::Result<Box<dyn NativePlugin>, Error> {
         // Platform-specific dynamic loading
         // This is a placeholder - actual implementation would use dlopen/LoadLibrary
         Err(Error::Plugin("Plugin loading not yet implemented".to_string()))
     }
 
     /// List available plugins in a directory.
-    pub fn discover(directory: &PathBuf) -> Result<Vec<PluginMetadata>> {
+    pub fn discover(directory: &PathBuf) -> std::result::Result<Vec<PluginMetadata>, Error> {
         // Scan directory for plugin libraries
         // This is a placeholder
         Ok(vec![])
     }
 
     /// Validate a plugin before loading.
-    pub fn validate(_metadata: &PluginMetadata) -> Result<()> {
+    pub fn validate(_metadata: &PluginMetadata) -> std::result::Result<(), Error> {
         // Basic validation - check required fields, API version compatibility
         Ok(())
     }
 }
 
 /// Plugin registry for managing loaded plugins.
-#[derive(Debug, Default)]
+#[derive(Default)]
 pub struct PluginRegistry {
     /// Loaded plugins indexed by ID
     plugins: std::collections::HashMap<String, Box<dyn NativePlugin>>,
@@ -93,9 +98,20 @@ pub struct PluginRegistry {
     metadata_registry: std::collections::HashMap<String, PluginMetadata>,
 }
 
+use std::fmt::Debug;
+
+impl Debug for PluginRegistry {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("PluginRegistry")
+            .field("plugins_count", &self.plugins.len())
+            .field("metadata_count", &self.metadata_registry.len())
+            .finish()
+    }
+}
+
 impl PluginRegistry {
     /// Register a plugin.
-    pub fn register(&mut self, plugin: Box<dyn NativePlugin>) -> Result<()> {
+    pub fn register(&mut self, plugin: Box<dyn NativePlugin>) -> std::result::Result<(), Error> {
         let metadata = plugin.metadata().clone();
         let id = metadata.id.clone();
 
@@ -125,7 +141,7 @@ impl PluginRegistry {
     }
 
     /// Unregister a plugin.
-    pub fn unregister(&mut self, id: &str) -> Result<()> {
+    pub fn unregister(&mut self, id: &str) -> std::result::Result<(), Error> {
         if !self.plugins.contains_key(id) {
             return Err(Error::Plugin(format!("Plugin not registered: {}", id)));
         }

@@ -6,7 +6,7 @@ use serde::Deserialize;
 use std::path::PathBuf;
 
 /// Configuration for cleaning operations.
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Debug, Clone, Deserialize, PartialEq)]
 pub struct CleaningConfig {
     /// Whether to run in dry-run mode (simulate without actual deletion)
     #[serde(default = "default_true")]
@@ -49,7 +49,7 @@ fn default_max_size() -> u64 {
 }
 
 /// Configuration for scanning operations.
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Debug, Clone, Deserialize, PartialEq)]
 pub struct ScanConfig {
     /// Whether to scan recursively
     #[serde(default = "default_true")]

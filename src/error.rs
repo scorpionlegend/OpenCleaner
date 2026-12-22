@@ -80,4 +80,6 @@ impl From<&str> for Error {
     }
 }
 
+/// Alias for `std::result::Result<T, Error>`, the standard result type for
+/// all OpenCleaner functions.
 pub type Result<T> = std::result::Result<T, Error>;

@@ -3,7 +3,6 @@
 //! This module provides rule-based junk detection capabilities.
 //! Detection combines predefined rules with file metadata analysis.
 
-use crate::error::Error;
 use std::path::Path;
 
 /// A rule for detecting junk files.
@@ -53,7 +52,7 @@ impl JunkRule {
             // Check extension match
             if let Some(ext) = path.extension() {
                 let ext_str = ext.to_string_lossy().to_lowercase();
-                let pattern_lower = self.pattern.trim_start('.').to_lowercase();
+                let pattern_lower = self.pattern.trim_start_matches('.').to_lowercase();
                 ext_str == pattern_lower
             } else {
                 false
@@ -177,8 +176,8 @@ pub struct FileMetadata {
     pub path: std::path::PathBuf,
     /// File size in bytes
     pub size: u64,
-    /// Last modified time
-    pub modified: std::time::SystemTime,
+    /// Last modified time (when available)
+    pub modified: Option<std::time::SystemTime>,
     /// File creation time (when available)
     pub created: Option<std::time::SystemTime>,
     /// Access count or other usage metadata
