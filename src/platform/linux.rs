@@ -1,10 +1,21 @@
 //! Linux-specific platform functionality for `OpenCleaner`.
+//!
+//! Follows the XDG Base Directory specification where applicable
+//! (`XDG_CACHE_HOME`, `XDG_DATA_HOME`, `XDG_STATE_HOME`, `XDG_RUNTIME_DIR`),
+//! with the documented fallbacks below `$HOME`.
 
 use crate::platform::{Platform, PlatformOperations};
 use std::env;
 use std::path::{Path, PathBuf};
 
+/// Directory prefixes that must never be cleaned automatically.
+const SYSTEM_PREFIXES: &[&str] = &[
+    "/bin", "/boot", "/dev", "/etc", "/lib", "/lib64", "/opt", "/proc", "/root", "/sbin", "/sys",
+    "/usr", "/var",
+];
+
 /// Linux platform-specific operations.
+#[derive(Debug, Default, Clone, Copy)]
 pub struct Linux;
 
 impl PlatformOperations for Linux {
@@ -12,81 +23,183 @@ impl PlatformOperations for Linux {
         Platform::Linux
     }
 
-    /// Discover temporary directories relevant for junk cleaning on Linux.
+    /// Temporary directories relevant for junk cleaning on Linux.
     fn temp_dirs(&self) -> Vec<PathBuf> {
         let mut dirs = Vec::new();
 
-        // $TMPDIR environment variable
-        if let Some(tmpdir) = env::var_os("TMPDIR") {
-            dirs.push(PathBuf::from(tmpdir));
+        // User-scoped variables first.
+        for variable in ["TMPDIR", "TMP", "TEMP"] {
+            if let Some(path) = env_path(variable) {
+                push_unique(&mut dirs, path);
+            }
         }
 
-        // $TMP environment variable
-        if let Some(tmp) = env::var_os("TMP") {
-            dirs.push(PathBuf::from(tmp));
-        }
-
-        // $TEMP environment variable
-        if let Some(temp) = env::var_os("TEMP") {
-            dirs.push(PathBuf::from(temp));
-        }
-
-        // /tmp
-        dirs.push(PathBuf::from("/tmp"));
-
-        // /var/tmp
-        dirs.push(PathBuf::from("/var/tmp"));
+        // System-wide temporary directories.
+        push_unique(&mut dirs, PathBuf::from("/tmp"));
+        push_unique(&mut dirs, PathBuf::from("/var/tmp"));
 
         dirs
     }
 
-    /// Discover cache directories relevant for junk cleaning on Linux.
+    /// Cache directories relevant for junk cleaning on Linux.
     fn cache_dirs(&self) -> Vec<PathBuf> {
         let mut dirs = Vec::new();
 
-        // $XDG_CACHE_HOME if set, otherwise ~/.cache
-        if let Some(cachehome) = env::var_os("XDG_CACHE_HOME") {
-            dirs.push(PathBuf::from(cachehome));
+        if let Some(cache) = linux_cache_home() {
+            push_unique(&mut dirs, cache);
         }
 
-        // /var/cache
-        dirs.push(PathBuf::from("/var/cache"));
+        push_unique(&mut dirs, PathBuf::from("/var/cache"));
 
         dirs
     }
 
-    /// Discover log directories relevant for junk cleaning on Linux.
+    /// Log directories relevant for junk cleaning on Linux.
     fn log_dirs(&self) -> Vec<PathBuf> {
-        vec![
-            // System log directories
-            PathBuf::from("/var/log"),
-            // /run/log (runtime logs)
-            PathBuf::from("/run/log"),
-        ]
+        let mut dirs = Vec::new();
+
+        // System logs.
+        push_unique(&mut dirs, PathBuf::from("/var/log"));
+
+        // systemd journal (persistent and runtime).
+        push_unique(&mut dirs, PathBuf::from("/var/log/journal"));
+        push_unique(&mut dirs, PathBuf::from("/run/log"));
+        push_unique(&mut dirs, PathBuf::from("/run/log/journal"));
+
+        // Per-user state (application logs, crash reports).
+        if let Some(state) = linux_state_home() {
+            push_unique(&mut dirs, state);
+        }
+
+        dirs
     }
 
     /// Normalize a Linux path.
+    ///
+    /// Rebuilds the path from its components, collapsing redundant
+    /// separators and `.` segments.
     fn normalize_path(&self, path: &Path) -> PathBuf {
-        // Linux paths are already normalized
-        path.to_path_buf()
+        path.components().collect()
     }
 
-    /// Check if a path is a system directory that should be avoided.
+    /// Check whether a path belongs to a protected Linux system location.
+    ///
+    /// The match is boundary-aware: `/etc` is protected but `/etcetera` is not.
     fn is_system_dir(&self, path: &Path) -> bool {
-        let system_prefixes = ["/bin", "/sbin", "/usr", "/etc", "/var", "/proc", "/sys"];
+        let candidate = path.to_string_lossy();
 
-        system_prefixes
+        SYSTEM_PREFIXES
             .iter()
-            .any(|prefix| path.to_string_lossy().starts_with(prefix))
+            .any(|prefix| candidate == *prefix || candidate.starts_with(&format!("{prefix}/")))
     }
 
-    /// Get platform-specific permission requirements.
+    /// Platform-specific permission requirements.
     fn permission_requirements(&self) -> Vec<&'static str> {
         vec![
             "Read permission required for file analysis",
             "Write permission required for file deletion",
-            "May require root privileges for system directory cleaning",
+            "Root privileges may be required for system directories",
             "File locking may prevent deletion of in-use files",
         ]
+    }
+}
+
+/// Read an environment variable as a path.
+fn env_path(variable: &str) -> Option<PathBuf> {
+    env::var_os(variable).map(PathBuf::from)
+}
+
+/// Append a path if it is not present yet.
+fn push_unique(dirs: &mut Vec<PathBuf>, path: PathBuf) {
+    if !dirs.contains(&path) {
+        dirs.push(path);
+    }
+}
+
+/// The user's home directory (`$HOME`).
+pub fn linux_home_dir() -> Option<PathBuf> {
+    env_path("HOME")
+}
+
+/// Cache home: `$XDG_CACHE_HOME` or `~/.cache`.
+pub fn linux_cache_home() -> Option<PathBuf> {
+    env_path("XDG_CACHE_HOME").or_else(|| linux_home_dir().map(|home| home.join(".cache")))
+}
+
+/// Data home: `$XDG_DATA_HOME` or `~/.local/share`.
+pub fn linux_data_home() -> Option<PathBuf> {
+    env_path("XDG_DATA_HOME").or_else(|| linux_home_dir().map(|home| home.join(".local/share")))
+}
+
+/// State home: `$XDG_STATE_HOME` or `~/.local/state`.
+pub fn linux_state_home() -> Option<PathBuf> {
+    env_path("XDG_STATE_HOME").or_else(|| linux_home_dir().map(|home| home.join(".local/state")))
+}
+
+/// Runtime directory: `$XDG_RUNTIME_DIR` (per-user, ephemeral).
+pub fn linux_runtime_dir() -> Option<PathBuf> {
+    env_path("XDG_RUNTIME_DIR")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn ops() -> Linux {
+        Linux
+    }
+
+    #[test]
+    fn platform_is_linux() {
+        assert_eq!(ops().platform(), Platform::Linux);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn temp_dirs_are_discovered() {
+        assert_ne!(ops().temp_dirs().len(), 0);
+    }
+
+    #[test]
+    fn system_directories_are_protected() {
+        assert!(ops().is_system_dir(Path::new("/usr/lib")));
+        assert!(ops().is_system_dir(Path::new("/etc")));
+        assert!(ops().is_system_dir(Path::new("/var/log")));
+        assert!(ops().is_system_dir(Path::new("/proc/self")));
+    }
+
+    #[test]
+    fn boundary_aware_prefix_matching() {
+        // `/etcetera` is not inside `/etc`.
+        assert!(!ops().is_system_dir(Path::new("/etcetera")));
+        // User directories are not protected.
+        assert!(!ops().is_system_dir(Path::new("/home/user")));
+        assert!(!ops().is_system_dir(Path::new("relative/path")));
+    }
+
+    #[test]
+    fn normalize_path_is_idempotent() {
+        let normalized = ops().normalize_path(Path::new("/tmp//dir/./file.txt"));
+
+        assert!(!normalized.as_os_str().is_empty());
+        assert_eq!(normalized, ops().normalize_path(&normalized));
+    }
+
+    #[test]
+    fn xdg_helpers_respect_environment() {
+        if let Some(xdg) = env_path("XDG_CACHE_HOME") {
+            assert_eq!(linux_cache_home(), Some(xdg.clone()));
+            assert!(linux_cache_home().is_some());
+        } else if linux_home_dir().is_some() {
+            let cache = linux_cache_home().expect("HOME implies a cache home");
+            assert!(cache.ends_with(".cache"));
+        }
+    }
+
+    #[test]
+    fn permission_requirements_are_documented() {
+        let requirements = ops().permission_requirements();
+        assert_ne!(requirements.len(), 0);
+        assert!(requirements.iter().any(|r| r.contains("Root")));
     }
 }
