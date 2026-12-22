@@ -326,6 +326,8 @@ pub struct MetadataAnalysis {
     pub temporary: bool,
     /// Whether the entry looks like cache data.
     pub cache: bool,
+    /// Whether the entry looks like a log file.
+    pub log: bool,
 }
 
 /// Classification of a file extension.
@@ -665,6 +667,93 @@ fn cache_name_reason(name: &str) -> Option<&'static str> {
     }
 }
 
+/// Evidence that a path is a log file.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LogInfo {
+    /// Combined confidence from all evidence.
+    pub confidence: DetectionConfidence,
+    /// Reasons supporting the classification.
+    pub reasons: Vec<String>,
+}
+
+impl LogInfo {
+    /// Whether any evidence was found.
+    pub fn is_log(&self) -> bool {
+        !self.reasons.is_empty()
+    }
+}
+
+/// Identify a path as a log file.
+///
+/// Combines extension, file-name and directory evidence. Returns `None` when
+/// there is no evidence. Logs are not automatically junk: the result is a
+/// hint for the cleaning API.
+pub fn identify_log(path: &std::path::Path) -> Option<LogInfo> {
+    let mut reasons = Vec::new();
+    let mut confidence = DetectionConfidence::Low;
+
+    if let Some(info) = analyze_extension(path) {
+        if info.class == ExtensionClass::Log {
+            reasons.push(format!("log extension `.{}`", info.extension));
+            confidence = confidence.max(DetectionConfidence::High);
+        }
+    }
+
+    if let Some(name) = path.file_name().map(|name| name.to_string_lossy()) {
+        if let Some(reason) = log_name_reason(&name) {
+            reasons.push(reason.to_string());
+            confidence = confidence.max(DetectionConfidence::Medium);
+        }
+    }
+
+    // Log directories anywhere in the path, e.g. /var/log or ~/Library/Logs.
+    if let Some(component) = log_component(path) {
+        reasons.push(format!("inside log directory `{component}`"));
+        confidence = confidence.max(DetectionConfidence::Medium);
+    }
+
+    if reasons.is_empty() {
+        None
+    } else {
+        Some(LogInfo {
+            confidence,
+            reasons,
+        })
+    }
+}
+
+/// First path component that names a log directory.
+fn log_component(path: &std::path::Path) -> Option<String> {
+    path.components().find_map(|component| match component {
+        std::path::Component::Normal(name)
+            if DirectoryClass::from_name(&name.to_string_lossy()) == DirectoryClass::Log =>
+        {
+            Some(name.to_string_lossy().into_owned())
+        }
+        _ => None,
+    })
+}
+
+/// Name-based log file patterns, including rotated and compressed logs.
+// The input is lowercased before comparison, so the case-sensitive
+// extension checks are intentional.
+#[allow(clippy::case_sensitive_file_extension_comparisons)]
+fn log_name_reason(name: &str) -> Option<&'static str> {
+    let name = name.to_lowercase();
+
+    if name.contains(".log.") {
+        return Some("rotated or compressed log (`*.log.*`)");
+    }
+    if name.ends_with(".etl") {
+        return Some("Windows event trace log (`.etl`)");
+    }
+    if name.ends_with(".evtx") {
+        return Some("Windows event log (`.evtx`)");
+    }
+
+    None
+}
+
 /// Usage/access information for a file.
 #[derive(Debug, Clone, Default)]
 pub struct UsageInfo {
@@ -750,6 +839,13 @@ impl FileMetadata {
         identify_cache(&self.path)
     }
 
+    /// Evidence that this entry is a log file, if any.
+    ///
+    /// The result is a hint for the cleaning API; nothing is deleted.
+    pub fn identify_log(&self) -> Option<LogInfo> {
+        identify_log(&self.path)
+    }
+
     /// Derive the analysis facts used by detection.
     pub fn analyze(&self) -> MetadataAnalysis {
         MetadataAnalysis {
@@ -763,6 +859,7 @@ impl FileMetadata {
             directory_class: self.is_dir.then(|| DirectoryClass::classify(&self.path)),
             temporary: identify_temporary(&self.path).is_some(),
             cache: identify_cache(&self.path).is_some(),
+            log: identify_log(&self.path).is_some(),
         }
     }
 }
@@ -1270,6 +1367,60 @@ mod tests {
 
         assert!(metadata.identify_cache().is_some());
         assert!(metadata.analyze().cache);
+
+        std::fs::remove_dir_all(&base).expect("cleanup");
+    }
+
+    #[test]
+    fn log_extension_identifies_logs() {
+        let info = identify_log(Path::new("/home/u/app/output.log")).expect("identified");
+
+        assert!(info.is_log());
+        assert_eq!(info.confidence, DetectionConfidence::High);
+        assert!(info.reasons.iter().any(|r| r.contains("log")));
+    }
+
+    #[test]
+    fn rotated_and_compressed_logs_are_identified() {
+        for name in ["app.log.1", "app.log.gz", "error.log.old"] {
+            let info = identify_log(Path::new(name))
+                .unwrap_or_else(|| panic!("{name} should be identified"));
+            assert_eq!(info.confidence, DetectionConfidence::Medium);
+        }
+    }
+
+    #[test]
+    fn files_inside_log_directories_are_identified() {
+        for path in [
+            "/var/log/syslog",
+            "/home/u/Library/Logs/app/data",
+            "/run/log/journal/x",
+        ] {
+            let info = identify_log(Path::new(path))
+                .unwrap_or_else(|| panic!("{path} should be identified"));
+            assert_eq!(info.confidence, DetectionConfidence::Medium);
+        }
+    }
+
+    #[test]
+    fn ordinary_files_are_not_logs() {
+        assert!(identify_log(Path::new("/home/u/projects/main.rs")).is_none());
+        assert!(identify_log(Path::new("/home/u/project/logs.txt")).is_none());
+        assert!(identify_log(Path::new("/home/u/photo.jpg")).is_none());
+    }
+
+    #[test]
+    fn real_log_file_is_identified_through_metadata() {
+        let base = temp_file("logdir");
+        let log_dir = base.join("Logs");
+        std::fs::create_dir_all(&log_dir).expect("create dir");
+        let path = log_dir.join("app.log");
+        std::fs::write(&path, b"x").expect("write");
+
+        let metadata = FileMetadata::from_path(&path).expect("metadata");
+
+        assert!(metadata.identify_log().is_some());
+        assert!(metadata.analyze().log);
 
         std::fs::remove_dir_all(&base).expect("cleanup");
     }
