@@ -24,6 +24,34 @@ pub enum Platform {
     Other,
 }
 
+impl Platform {
+    /// Short lowercase name: `"windows"`, `"linux"`, `"macos"` or `"other"`.
+    pub fn name(&self) -> &'static str {
+        match self {
+            Platform::Windows => "windows",
+            Platform::Linux => "linux",
+            Platform::Macos => "macos",
+            Platform::Other => "other",
+        }
+    }
+
+    /// Whether this platform is officially supported.
+    pub fn is_supported(&self) -> bool {
+        !matches!(self, Platform::Other)
+    }
+
+    /// The operations implementation for this platform, independent of the
+    /// host that is running.
+    pub fn operations(&self) -> &'static dyn PlatformOperations {
+        match self {
+            Platform::Windows => &windows::Windows,
+            Platform::Linux => &linux::Linux,
+            Platform::Macos => &macos::Macos,
+            Platform::Other => &UnsupportedPlatform,
+        }
+    }
+}
+
 /// Current platform detection.
 pub fn current_platform() -> std::result::Result<Platform, Error> {
     #[cfg(target_os = "windows")]
@@ -51,6 +79,16 @@ pub fn platform_name() -> &'static str {
     }
 }
 
+/// The host operating system name (`std::env::consts::OS`).
+pub fn os() -> &'static str {
+    std::env::consts::OS
+}
+
+/// The host CPU architecture (`std::env::consts::ARCH`).
+pub fn architecture() -> &'static str {
+    std::env::consts::ARCH
+}
+
 /// Platform-specific operations.
 ///
 /// The trait is object-safe: use [`operations`] to obtain the implementation
@@ -74,29 +112,15 @@ pub trait PlatformOperations: Send + Sync {
 
 /// The platform operations implementation for the current platform.
 pub fn operations() -> &'static dyn PlatformOperations {
-    #[cfg(target_os = "windows")]
-    {
-        &windows::Windows
-    }
-    #[cfg(target_os = "linux")]
-    {
-        &linux::Linux
-    }
-    #[cfg(target_os = "macos")]
-    {
-        &macos::Macos
-    }
-    #[cfg(not(any(target_os = "windows", target_os = "linux", target_os = "macos")))]
-    {
-        &UnsupportedPlatform
+    match current_platform() {
+        Ok(platform) => platform.operations(),
+        Err(_) => &UnsupportedPlatform,
     }
 }
 
 /// Fallback implementation for unsupported platforms.
-#[cfg(not(any(target_os = "windows", target_os = "linux", target_os = "macos")))]
 struct UnsupportedPlatform;
 
-#[cfg(not(any(target_os = "windows", target_os = "linux", target_os = "macos")))]
 impl PlatformOperations for UnsupportedPlatform {
     fn platform(&self) -> Platform {
         Platform::Other
@@ -191,5 +215,50 @@ mod tests {
     fn normalize_path_returns_absolute_or_unchanged_path() {
         let normalized = operations().normalize_path(Path::new("."));
         assert!(!normalized.as_os_str().is_empty());
+    }
+
+    #[test]
+    fn operations_dispatch_by_variant_on_any_host() {
+        for platform in [Platform::Windows, Platform::Linux, Platform::Macos] {
+            assert_eq!(platform.operations().platform(), platform);
+        }
+        assert_eq!(
+            Platform::Other.operations().platform(),
+            Platform::Other,
+            "unsupported platforms must be refused"
+        );
+    }
+
+    #[test]
+    fn platform_names_and_support_flags() {
+        assert_eq!(Platform::Windows.name(), "windows");
+        assert_eq!(Platform::Linux.name(), "linux");
+        assert_eq!(Platform::Macos.name(), "macos");
+        assert_eq!(Platform::Other.name(), "other");
+
+        assert!(Platform::Windows.is_supported());
+        assert!(Platform::Linux.is_supported());
+        assert!(Platform::Macos.is_supported());
+        assert!(!Platform::Other.is_supported());
+    }
+
+    #[test]
+    fn unsupported_platform_refuses_cleaning() {
+        let ops = Platform::Other.operations();
+        assert!(ops.is_system_dir(Path::new("anywhere")));
+        assert_eq!(ops.temp_dirs().len(), 0);
+    }
+
+    #[test]
+    fn detected_platform_is_supported() {
+        let platform = current_platform().expect("supported host");
+        assert!(platform.is_supported());
+        assert_eq!(platform_name(), platform.name());
+    }
+
+    #[test]
+    fn os_and_architecture_are_reported() {
+        assert_ne!(os().len(), 0);
+        assert_ne!(architecture().len(), 0);
     }
 }

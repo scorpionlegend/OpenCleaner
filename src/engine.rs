@@ -289,6 +289,11 @@ impl Engine {
         platform_name()
     }
 
+    /// Get the host CPU architecture.
+    pub fn architecture(&self) -> &'static str {
+        crate::platform::architecture()
+    }
+
     /// Permission requirements reported by the platform implementation.
     pub fn permission_requirements(&self) -> Vec<&'static str> {
         crate::platform::operations().permission_requirements()
