@@ -278,6 +278,9 @@ pub trait DetectionRuleProvider: Send + Sync {
 }
 
 /// Metadata about a file used in detection.
+///
+/// Built with [`FileMetadata::from_path`], which inspects the entry itself
+/// (via `symlink_metadata`) and never follows symbolic links.
 #[derive(Debug, Clone)]
 pub struct FileMetadata {
     /// File path
@@ -286,10 +289,35 @@ pub struct FileMetadata {
     pub size: u64,
     /// Last modified time (when available)
     pub modified: Option<std::time::SystemTime>,
+    /// Last access time (when available)
+    pub accessed: Option<std::time::SystemTime>,
     /// File creation time (when available)
     pub created: Option<std::time::SystemTime>,
+    /// Whether the entry is a directory
+    pub is_dir: bool,
+    /// Whether the entry is a symbolic link
+    pub is_symlink: bool,
+    /// Whether the entry is read-only
+    pub readonly: bool,
     /// Access count or other usage metadata
     pub usage_info: UsageInfo,
+}
+
+/// Derived analysis of [`FileMetadata`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct MetadataAnalysis {
+    /// Age since last modification, when known.
+    pub age: Option<std::time::Duration>,
+    /// Whether the entry is an empty regular file.
+    pub empty: bool,
+    /// Whether the entry is a directory.
+    pub directory: bool,
+    /// Whether the entry is a symbolic link.
+    pub symlink: bool,
+    /// Whether the entry is read-only.
+    pub readonly: bool,
+    /// Lowercased file extension, if any.
+    pub extension: Option<String>,
 }
 
 /// Usage/access information for a file.
@@ -304,7 +332,9 @@ pub struct UsageInfo {
 }
 
 impl FileMetadata {
-    /// Create new file metadata from a path and metadata.
+    /// Read metadata for `path`.
+    ///
+    /// Symbolic links are inspected, not followed.
     ///
     /// # Errors
     ///
@@ -313,27 +343,64 @@ impl FileMetadata {
     pub fn from_path(path: &std::path::Path) -> crate::error::Result<Self> {
         use crate::error::IoResultExt;
 
-        let metadata = path.metadata().with_fs_context("read metadata", path)?;
-        let len = metadata.len();
-        let modified = metadata.modified().ok();
-
-        let created = metadata.created().ok();
-
-        let access_count = 0u64; // Would need platform-specific info
-        let last_access = None; // Would need platform-specific info
-        let currently_in_use = false;
+        let metadata = path
+            .symlink_metadata()
+            .with_fs_context("read metadata", path)?;
+        let file_type = metadata.file_type();
 
         Ok(FileMetadata {
             path: path.to_path_buf(),
-            size: len,
-            modified,
-            created,
-            usage_info: UsageInfo {
-                access_count,
-                last_access,
-                currently_in_use,
-            },
+            size: metadata.len(),
+            modified: metadata.modified().ok(),
+            accessed: metadata.accessed().ok(),
+            created: metadata.created().ok(),
+            is_dir: file_type.is_dir(),
+            is_symlink: file_type.is_symlink(),
+            readonly: metadata.permissions().readonly(),
+            usage_info: UsageInfo::default(),
         })
+    }
+
+    /// Lowercased file extension, if any.
+    pub fn extension(&self) -> Option<String> {
+        self.path
+            .extension()
+            .map(|extension| extension.to_string_lossy().to_lowercase())
+    }
+
+    /// Age since the last modification, if the time is known.
+    pub fn age(&self) -> Option<std::time::Duration> {
+        self.modified
+            .and_then(|modified| std::time::SystemTime::now().duration_since(modified).ok())
+    }
+
+    /// Whether the entry was modified longer than `age` ago.
+    ///
+    /// Unknown modification times are treated as not old.
+    pub fn is_older_than(&self, age: std::time::Duration) -> bool {
+        self.age().is_some_and(|actual| actual > age)
+    }
+
+    /// Whether this is an empty regular file.
+    pub fn is_empty_file(&self) -> bool {
+        self.size == 0 && !self.is_dir
+    }
+
+    /// Whether the file is larger than `threshold` bytes.
+    pub fn is_larger_than(&self, threshold: u64) -> bool {
+        self.size > threshold
+    }
+
+    /// Derive the analysis facts used by detection.
+    pub fn analyze(&self) -> MetadataAnalysis {
+        MetadataAnalysis {
+            age: self.age(),
+            empty: self.is_empty_file(),
+            directory: self.is_dir,
+            symlink: self.is_symlink,
+            readonly: self.readonly,
+            extension: self.extension(),
+        }
     }
 }
 
@@ -494,5 +561,111 @@ mod tests {
         let set = RuleSet::new();
         assert!(set.evaluate(Path::new("anything.tmp"), 0).is_none());
         assert!(!set.matches_any(Path::new("anything.tmp"), 0));
+    }
+
+    /// Unique temp path for a test file.
+    fn temp_file(name: &str) -> std::path::PathBuf {
+        std::env::temp_dir().join(format!("opencleaner-{}-{name}", std::process::id()))
+    }
+
+    #[test]
+    fn from_path_reads_basic_metadata() {
+        let path = temp_file("meta.txt");
+        std::fs::write(&path, b"hello").expect("write");
+
+        let metadata = FileMetadata::from_path(&path).expect("metadata");
+
+        assert_eq!(metadata.size, 5);
+        assert_eq!(metadata.extension().as_deref(), Some("txt"));
+        assert!(!metadata.is_dir);
+        assert!(!metadata.is_symlink);
+        assert!(metadata.age().is_some());
+
+        std::fs::remove_file(&path).expect("cleanup");
+    }
+
+    #[test]
+    fn empty_files_are_detected() {
+        let path = temp_file("empty.log");
+        std::fs::write(&path, b"").expect("write");
+
+        let metadata = FileMetadata::from_path(&path).expect("metadata");
+
+        assert!(metadata.is_empty_file());
+        let analysis = metadata.analyze();
+        assert!(analysis.empty);
+        assert!(!analysis.directory);
+
+        std::fs::remove_file(&path).expect("cleanup");
+    }
+
+    #[test]
+    fn old_files_are_detected_by_modification_time() {
+        let path = temp_file("old.log");
+        let file = std::fs::File::create(&path).expect("create");
+
+        let month_ago = std::time::SystemTime::now() - std::time::Duration::from_secs(30 * 86_400);
+        let times = std::fs::FileTimes::new().set_modified(month_ago);
+        file.set_times(times).expect("set times");
+        drop(file);
+
+        let metadata = FileMetadata::from_path(&path).expect("metadata");
+
+        assert!(metadata.is_older_than(std::time::Duration::from_secs(7 * 86_400)));
+        assert!(!metadata.is_older_than(std::time::Duration::from_secs(365 * 86_400)));
+
+        std::fs::remove_file(&path).expect("cleanup");
+    }
+
+    #[test]
+    fn size_helpers_work() {
+        let path = temp_file("sized.bin");
+        std::fs::write(&path, vec![0u8; 32]).expect("write");
+
+        let metadata = FileMetadata::from_path(&path).expect("metadata");
+
+        assert!(metadata.is_larger_than(31));
+        assert!(!metadata.is_larger_than(32));
+
+        std::fs::remove_file(&path).expect("cleanup");
+    }
+
+    #[test]
+    fn missing_paths_return_filesystem_error() {
+        let path = temp_file("missing.txt");
+
+        let error = FileMetadata::from_path(&path).expect_err("must fail");
+
+        assert!(error.is_io());
+        assert_eq!(error.path(), Some(path.as_path()));
+    }
+
+    #[test]
+    fn extension_is_lowercased() {
+        let path = temp_file("DATA.TMP");
+        std::fs::write(&path, b"x").expect("write");
+
+        let metadata = FileMetadata::from_path(&path).expect("metadata");
+
+        assert_eq!(metadata.extension().as_deref(), Some("tmp"));
+
+        std::fs::remove_file(&path).expect("cleanup");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn symlinks_are_not_followed() {
+        let target = temp_file("link-target.txt");
+        let link = temp_file("link.txt");
+        std::fs::write(&target, b"target").expect("write target");
+        std::os::unix::fs::symlink(&target, &link).expect("create symlink");
+
+        let metadata = FileMetadata::from_path(&link).expect("metadata");
+
+        assert!(metadata.is_symlink);
+        assert!(metadata.analyze().symlink);
+
+        std::fs::remove_file(&link).expect("cleanup link");
+        std::fs::remove_file(&target).expect("cleanup target");
     }
 }
