@@ -177,8 +177,15 @@ pub struct UsageInfo {
 
 impl FileMetadata {
     /// Create new file metadata from a path and metadata.
-    pub fn from_path(path: &std::path::Path) -> std::io::Result<Self> {
-        let metadata = path.metadata()?;
+    ///
+    /// # Errors
+    ///
+    /// Returns an [`Error::Filesystem`](crate::error::Error::Filesystem)
+    /// carrying the path when the file metadata cannot be read.
+    pub fn from_path(path: &std::path::Path) -> crate::error::Result<Self> {
+        use crate::error::IoResultExt;
+
+        let metadata = path.metadata().with_fs_context("read metadata", path)?;
         let len = metadata.len();
         let modified = metadata.modified().ok();
 

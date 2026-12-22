@@ -89,7 +89,7 @@ pub mod rules;
 
 pub use config::*;
 pub use engine::*;
-pub use error::{Error, Result};
+pub use error::{Error, IoResultExt, Result};
 pub use platform::*;
 pub use rules::*;
 
