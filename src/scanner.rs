@@ -409,7 +409,7 @@ mod tests {
     fn symlink_cycles_terminate_when_following_links() {
         let base = workspace("cycle");
         write(&base.join("loop").join("data.tmp"), b"x");
-        std::os::unix::fs::symlink(&base.join("loop"), base.join("loop").join("self"))
+        std::os::unix::fs::symlink(base.join("loop"), base.join("loop").join("self"))
             .expect("create symlink");
 
         let config = ScanConfig {
