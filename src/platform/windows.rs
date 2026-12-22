@@ -183,8 +183,12 @@ mod tests {
 
     #[test]
     fn temp_dirs_are_discovered() {
-        let dirs = ops().temp_dirs();
-        assert_ne!(dirs.len(), 0, "at least the system temp dir is known");
+        // Windows environment variables only exist on Windows hosts.
+        #[cfg(target_os = "windows")]
+        {
+            let dirs = ops().temp_dirs();
+            assert_ne!(dirs.len(), 0, "at least the system temp dir is known");
+        }
     }
 
     #[test]
