@@ -320,6 +320,8 @@ pub struct MetadataAnalysis {
     pub extension: Option<String>,
     /// Classification of the extension, if any.
     pub extension_class: Option<ExtensionClass>,
+    /// Classification of the directory name, when the entry is a directory.
+    pub directory_class: Option<DirectoryClass>,
 }
 
 /// Classification of a file extension.
@@ -404,6 +406,103 @@ pub fn analyze_extension(path: &std::path::Path) -> Option<ExtensionInfo> {
     })
 }
 
+/// Classification of a directory name.
+///
+/// Like extensions, a directory name is a hint, never proof.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum DirectoryClass {
+    /// Temporary directories (`tmp`, `temp`).
+    Temporary,
+    /// Cache directories (`cache`, `caches`, `thumbnails`).
+    Cache,
+    /// Log directories (`log`, `logs`).
+    Log,
+    /// Any other directory.
+    Other,
+}
+
+impl DirectoryClass {
+    /// Classify a directory by its final path component (case-insensitive).
+    ///
+    /// Leading dots are ignored, so hidden directories like `.cache` and
+    /// `.logs` are recognized.
+    pub fn classify(path: &std::path::Path) -> Self {
+        match directory_name(path)
+            .as_deref()
+            .map(|name| name.trim_start_matches('.'))
+        {
+            Some("tmp" | "temp") => DirectoryClass::Temporary,
+            Some("cache" | "caches" | "thumbnails") => DirectoryClass::Cache,
+            Some("log" | "logs") => DirectoryClass::Log,
+            _ => DirectoryClass::Other,
+        }
+    }
+
+    /// Short lowercase label.
+    pub fn label(self) -> &'static str {
+        match self {
+            DirectoryClass::Temporary => "temporary",
+            DirectoryClass::Cache => "cache",
+            DirectoryClass::Log => "log",
+            DirectoryClass::Other => "other",
+        }
+    }
+
+    /// Confidence suggested by this class alone.
+    pub fn confidence(self) -> DetectionConfidence {
+        match self {
+            DirectoryClass::Temporary => DetectionConfidence::High,
+            DirectoryClass::Cache | DirectoryClass::Log => DetectionConfidence::Medium,
+            DirectoryClass::Other => DetectionConfidence::Low,
+        }
+    }
+
+    /// Whether the class suggests a junk directory.
+    pub fn is_junk(&self) -> bool {
+        !matches!(self, DirectoryClass::Other)
+    }
+}
+
+/// Result of analyzing a directory.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DirectoryInfo {
+    /// Classification of the directory.
+    pub class: DirectoryClass,
+    /// Confidence suggested by the name alone.
+    pub confidence: DetectionConfidence,
+    /// Human-readable reason.
+    pub reason: String,
+}
+
+/// Analyze a directory path by name.
+///
+/// This is a pure path operation: it does not touch the filesystem. Combine
+/// it with [`FileMetadata`] to confirm the entry is a directory.
+pub fn analyze_directory(path: &std::path::Path) -> DirectoryInfo {
+    let class = DirectoryClass::classify(path);
+    let name = directory_name(path).unwrap_or_else(|| path.to_string_lossy().to_lowercase());
+
+    let reason = match class {
+        DirectoryClass::Temporary => format!("directory `{name}` holds temporary files"),
+        DirectoryClass::Cache => format!("directory `{name}` holds cached files"),
+        DirectoryClass::Log => format!("directory `{name}` holds log files"),
+        DirectoryClass::Other => format!("directory `{name}` has no known junk purpose"),
+    };
+
+    DirectoryInfo {
+        class,
+        confidence: class.confidence(),
+        reason,
+    }
+}
+
+/// Lowercased final path component.
+fn directory_name(path: &std::path::Path) -> Option<String> {
+    path.file_name()
+        .map(|name| name.to_string_lossy().to_lowercase())
+}
+
 /// Usage/access information for a file.
 #[derive(Debug, Clone, Default)]
 pub struct UsageInfo {
@@ -485,6 +584,7 @@ impl FileMetadata {
             readonly: self.readonly,
             extension: self.extension(),
             extension_class: analyze_extension(&self.path).map(|info| info.class),
+            directory_class: self.is_dir.then(|| DirectoryClass::classify(&self.path)),
         }
     }
 }
@@ -805,7 +905,68 @@ mod tests {
 
         assert_eq!(analysis.extension.as_deref(), Some("tmp"));
         assert_eq!(analysis.extension_class, Some(ExtensionClass::Temporary));
+        assert_eq!(analysis.directory_class, None, "files are not directories");
 
         std::fs::remove_file(&path).expect("cleanup");
+    }
+
+    #[test]
+    fn directory_classification_is_case_insensitive() {
+        assert_eq!(
+            DirectoryClass::classify(Path::new("/var/TEMP")),
+            DirectoryClass::Temporary
+        );
+        assert_eq!(
+            DirectoryClass::classify(Path::new("/home/u/.cache")),
+            DirectoryClass::Cache
+        );
+        assert_eq!(
+            DirectoryClass::classify(Path::new("/var/log/")),
+            DirectoryClass::Log
+        );
+        assert_eq!(
+            DirectoryClass::classify(Path::new("/home/u/Documents")),
+            DirectoryClass::Other
+        );
+    }
+
+    #[test]
+    fn directory_classes_have_confidence_and_junk_flag() {
+        assert!(DirectoryClass::Temporary.is_junk());
+        assert!(DirectoryClass::Cache.is_junk());
+        assert!(!DirectoryClass::Other.is_junk());
+        assert_eq!(
+            DirectoryClass::Temporary.confidence(),
+            DetectionConfidence::High
+        );
+        assert_eq!(DirectoryClass::Other.confidence(), DetectionConfidence::Low);
+        assert_eq!(DirectoryClass::Cache.label(), "cache");
+    }
+
+    #[test]
+    fn analyze_directory_explains_its_classification() {
+        let temp = analyze_directory(Path::new("/tmp"));
+        assert_eq!(temp.class, DirectoryClass::Temporary);
+        assert!(temp.reason.contains("tmp"));
+
+        let other = analyze_directory(Path::new("/home/u/projects"));
+        assert_eq!(other.class, DirectoryClass::Other);
+        assert!(other.reason.contains("projects"));
+    }
+
+    #[test]
+    fn metadata_analysis_includes_directory_class() {
+        let base = temp_file("dirs");
+        let temp_dir = base.join("Temp");
+        std::fs::create_dir_all(&temp_dir).expect("create dir");
+
+        let analysis = FileMetadata::from_path(&temp_dir)
+            .expect("metadata")
+            .analyze();
+
+        assert!(analysis.directory);
+        assert_eq!(analysis.directory_class, Some(DirectoryClass::Temporary));
+
+        std::fs::remove_dir_all(&base).expect("cleanup");
     }
 }
