@@ -1,6 +1,7 @@
 //! Engine core functionality for `OpenCleaner`.
 
 use crate::config::{CleaningConfig, OpenCleanerConfig, ScanConfig};
+use crate::diagnostics::{Diagnostics, Level};
 use crate::error::Error;
 use crate::platform::{Platform, current_platform, platform_name};
 use crate::plugins::PluginRegistry;
@@ -10,13 +11,15 @@ use std::path::Path;
 /// The main `OpenCleaner` engine.
 ///
 /// The engine owns the configuration, the detected platform, the active rule
-/// set and the plugin registry. It orchestrates scanning and cleaning.
+/// set, the plugin registry and the diagnostics handle. It orchestrates
+/// scanning and cleaning.
 #[derive(Debug)]
 pub struct Engine {
     config: OpenCleanerConfig,
     platform: Platform,
     rules: RuleSet,
     plugins: PluginRegistry,
+    diagnostics: Diagnostics,
 }
 
 impl Engine {
@@ -31,13 +34,65 @@ impl Engine {
     /// Returns [`Error::Config`] if the configuration is invalid, or
     /// [`Error::Platform`] if the current platform is unsupported.
     pub fn new(config: OpenCleanerConfig) -> Result<Self, Error> {
+        Self::build(config, Diagnostics::disabled())
+    }
+
+    /// Create an engine with an explicit diagnostics handle.
+    ///
+    /// # Errors
+    ///
+    /// See [`Engine::new`].
+    pub fn with_diagnostics(
+        config: OpenCleanerConfig,
+        diagnostics: Diagnostics,
+    ) -> Result<Self, Error> {
+        Self::build(config, diagnostics)
+    }
+
+    fn build(config: OpenCleanerConfig, diagnostics: Diagnostics) -> Result<Self, Error> {
         let mut config = config;
         config.validate()?;
         let platform = current_platform()?;
 
+        crate::diag!(diagnostics, Level::Debug, "engine", "initializing engine");
+
         // Populate platform directories with discovered defaults when unset.
         if config.platform.is_empty() {
             config.platform = crate::config::PlatformConfig::discover();
+            crate::diag!(
+                diagnostics,
+                Level::Debug,
+                "engine",
+                "discovered {} temp, {} cache and {} log directories",
+                config.platform.temp_dirs.len(),
+                config.platform.cache_dirs.len(),
+                config.platform.log_dirs.len()
+            );
+        }
+
+        crate::diag!(
+            diagnostics,
+            Level::Info,
+            "engine",
+            "platform detected: {}",
+            platform_name()
+        );
+
+        if !config.cleaning.dry_run {
+            crate::diag!(
+                diagnostics,
+                Level::Warn,
+                "engine",
+                "dry-run disabled: cleaning will delete approved files"
+            );
+        }
+        if !config.cleaning.require_approval {
+            crate::diag!(
+                diagnostics,
+                Level::Warn,
+                "engine",
+                "approval disabled: cleaning may delete files without review"
+            );
         }
 
         Ok(Engine {
@@ -45,6 +100,7 @@ impl Engine {
             platform,
             rules: RuleSet::default(),
             plugins: PluginRegistry::default(),
+            diagnostics,
         })
     }
 
@@ -103,6 +159,12 @@ impl Engine {
     pub fn set_config(&mut self, config: OpenCleanerConfig) -> Result<(), Error> {
         config.validate()?;
         self.config = config;
+        crate::diag!(
+            self.diagnostics,
+            Level::Debug,
+            "engine",
+            "configuration replaced"
+        );
         Ok(())
     }
 
@@ -165,6 +227,16 @@ impl Engine {
     /// Disabling dry-run allows the cleaning engine to delete approved files.
     pub fn set_dry_run(&mut self, dry_run: bool) {
         self.config.cleaning.dry_run = dry_run;
+        if dry_run {
+            crate::diag!(self.diagnostics, Level::Debug, "engine", "dry-run enabled");
+        } else {
+            crate::diag!(
+                self.diagnostics,
+                Level::Warn,
+                "engine",
+                "dry-run disabled: cleaning will delete approved files"
+            );
+        }
     }
 
     /// Require or waive explicit approval before deletion.
@@ -172,6 +244,26 @@ impl Engine {
     /// Waiving approval weakens a core safety guarantee; prefer keeping it on.
     pub fn set_require_approval(&mut self, require_approval: bool) {
         self.config.cleaning.require_approval = require_approval;
+        if require_approval {
+            crate::diag!(
+                self.diagnostics,
+                Level::Debug,
+                "engine",
+                "approval required"
+            );
+        } else {
+            crate::diag!(
+                self.diagnostics,
+                Level::Warn,
+                "engine",
+                "approval disabled: cleaning may delete files without review"
+            );
+        }
+    }
+
+    /// Get the diagnostics handle.
+    pub fn diagnostics(&self) -> &Diagnostics {
+        &self.diagnostics
     }
 
     /// Get the detected platform.
@@ -236,12 +328,20 @@ impl Engine {
 #[derive(Debug, Default)]
 pub struct EngineBuilder {
     config: OpenCleanerConfig,
+    diagnostics: Diagnostics,
 }
 
 impl EngineBuilder {
     /// Create a builder with the default configuration.
     pub fn new() -> Self {
         EngineBuilder::default()
+    }
+
+    /// Install a diagnostics handle for the engine.
+    #[must_use]
+    pub fn diagnostics(mut self, diagnostics: Diagnostics) -> Self {
+        self.diagnostics = diagnostics;
+        self
     }
 
     /// Replace the full configuration.
@@ -278,7 +378,7 @@ impl EngineBuilder {
     ///
     /// See [`Engine::new`].
     pub fn build(self) -> Result<Engine, Error> {
-        Engine::new(self.config)
+        Engine::build(self.config, self.diagnostics)
     }
 }
 
@@ -420,5 +520,65 @@ mod tests {
             "merged lists must not contain duplicates"
         );
         assert!(!engine.is_dry_run());
+    }
+
+    type Captured = std::sync::Arc<std::sync::Mutex<Vec<(Level, String)>>>;
+
+    fn collecting_diagnostics() -> (Diagnostics, Captured) {
+        let records = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let buffer = std::sync::Arc::clone(&records);
+        let diagnostics = Diagnostics::with_sink(
+            move |record: &crate::diagnostics::Record<'_>| {
+                buffer
+                    .lock()
+                    .expect("lock")
+                    .push((record.level, record.message()));
+            },
+            Level::Trace,
+        );
+        (diagnostics, records)
+    }
+
+    #[test]
+    fn initialization_reports_platform() {
+        let (diagnostics, records) = collecting_diagnostics();
+
+        let engine = EngineBuilder::new()
+            .diagnostics(diagnostics)
+            .build()
+            .expect("engine initializes");
+
+        assert!(engine.diagnostics().enabled(Level::Info));
+        let records = records.lock().expect("lock");
+        assert!(
+            records.iter().any(|(level, message)| *level == Level::Info
+                && message.starts_with("platform detected"))
+        );
+    }
+
+    #[test]
+    fn disabling_safety_guards_emits_warnings() {
+        let (diagnostics, records) = collecting_diagnostics();
+        let mut engine = EngineBuilder::new()
+            .diagnostics(diagnostics)
+            .build()
+            .expect("engine initializes");
+
+        engine.set_dry_run(false);
+        engine.set_require_approval(false);
+
+        let warnings = records
+            .lock()
+            .expect("lock")
+            .iter()
+            .filter(|(level, _)| *level == Level::Warn)
+            .count();
+        assert_eq!(warnings, 2, "each disabled guard must warn");
+    }
+
+    #[test]
+    fn default_engine_has_no_output() {
+        let engine = Engine::with_defaults().expect("engine initializes");
+        assert!(!engine.diagnostics().enabled(Level::Error));
     }
 }

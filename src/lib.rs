@@ -81,6 +81,7 @@ pub mod plugin_version {
 
 /// Module declarations
 pub mod config;
+pub mod diagnostics;
 pub mod engine;
 pub mod error;
 pub mod platform;
@@ -100,6 +101,7 @@ pub use rules::*;
 /// ```
 pub mod prelude {
     pub use crate::config::{CleaningConfig, OpenCleanerConfig, ScanConfig};
+    pub use crate::diagnostics::{Diagnostics, Level};
     pub use crate::engine::Engine;
     pub use crate::error::{Error, Result};
     pub use crate::platform::{Platform, current_platform, platform_name};
