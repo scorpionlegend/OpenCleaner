@@ -11,6 +11,7 @@ use std::path::Path;
 ///
 /// The engine owns the configuration, the detected platform, the active rule
 /// set and the plugin registry. It orchestrates scanning and cleaning.
+#[derive(Debug)]
 pub struct Engine {
     config: OpenCleanerConfig,
     platform: Platform,

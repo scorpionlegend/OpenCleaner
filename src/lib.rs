@@ -29,6 +29,30 @@
 //! engine.scan_dir("/path/to/scan").expect("Scan failed");
 //! ```
 //!
+//! # API Overview
+//!
+//! The crate root re-exports the primary types. Everything is also reachable
+//! through its module path.
+//!
+//! - [`Engine`] - entry point; owns configuration, platform and plugin state
+//! - Configuration: [`OpenCleanerConfig`], [`CleaningConfig`], [`ScanConfig`],
+//!   [`PlatformConfig`]
+//! - Platform: [`Platform`], [`PlatformOperations`], [`current_platform`],
+//!   [`platform_name`]
+//! - Detection: [`RuleSet`], [`JunkRule`], [`FileMetadata`]
+//! - Plugins: [`NativePlugin`](plugins::NativePlugin),
+//!   [`PluginRegistry`](plugins::PluginRegistry)
+//! - Errors: [`Error`], [`Result`]
+//!
+//! Use the [`prelude`] for convenient imports.
+//!
+//! # Stability
+//!
+//! `OpenCleaner` is in the `0.x` series: the API is usable but may still change
+//! between minor releases. From `1.0.0` onward the crate follows semantic
+//! versioning. Public enums marked `#[non_exhaustive]` may gain variants in
+//! minor releases; match with a wildcard arm.
+//!
 //! # Safety
 //!
 //! `OpenCleaner` follows strict safety guidelines:
@@ -55,9 +79,9 @@ pub mod plugin_version {
     pub const MAX_SUPPORTED: u32 = 2;
 }
 
+/// Module declarations
 pub mod config;
 pub mod engine;
-/// Module declarations
 pub mod error;
 pub mod platform;
 pub mod plugins;
@@ -65,5 +89,18 @@ pub mod rules;
 
 pub use config::*;
 pub use engine::*;
+pub use error::{Error, Result};
 pub use platform::*;
 pub use rules::*;
+
+/// Commonly used types for convenient importing.
+///
+/// ```
+/// use opencleaner::prelude::*;
+/// ```
+pub mod prelude {
+    pub use crate::config::{CleaningConfig, OpenCleanerConfig, ScanConfig};
+    pub use crate::engine::Engine;
+    pub use crate::error::{Error, Result};
+    pub use crate::platform::{Platform, current_platform, platform_name};
+}

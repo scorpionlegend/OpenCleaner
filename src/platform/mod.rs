@@ -12,6 +12,7 @@ use std::path::{Path, PathBuf};
 
 /// Platform detection.
 #[derive(Debug, Clone, PartialEq)]
+#[non_exhaustive]
 pub enum Platform {
     /// Windows operating system
     Windows,

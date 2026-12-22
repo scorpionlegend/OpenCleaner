@@ -7,6 +7,7 @@ use std::fmt;
 
 /// Error type for `OpenCleaner` operations.
 #[derive(Debug)]
+#[non_exhaustive]
 pub enum Error {
     /// Filesystem I/O error
     Io(std::io::Error),

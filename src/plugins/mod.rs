@@ -42,6 +42,7 @@ pub trait NativePlugin: Send + Sync + 'static {
 
 /// Types of plugin operations.
 #[derive(Debug, Clone, PartialEq)]
+#[non_exhaustive]
 pub enum PluginOperation {
     /// Scan a directory for potential junk
     ScanDirectory {

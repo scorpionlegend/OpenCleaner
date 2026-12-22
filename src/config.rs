@@ -228,6 +228,24 @@ impl PlatformConfig {
     }
 }
 
+impl From<CleaningConfig> for OpenCleanerConfig {
+    fn from(cleaning: CleaningConfig) -> Self {
+        OpenCleanerConfig {
+            cleaning,
+            ..OpenCleanerConfig::default()
+        }
+    }
+}
+
+impl From<ScanConfig> for OpenCleanerConfig {
+    fn from(scanning: ScanConfig) -> Self {
+        OpenCleanerConfig {
+            scanning,
+            ..OpenCleanerConfig::default()
+        }
+    }
+}
+
 impl CleaningConfig {
     /// Validate the cleaning configuration.
     pub fn validate(&self) -> Result<()> {
