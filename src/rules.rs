@@ -613,7 +613,7 @@ pub fn identify_cache(path: &std::path::Path) -> Option<CacheInfo> {
     if let Some(info) = analyze_extension(path) {
         if info.class == ExtensionClass::Cache {
             reasons.push(format!("cache extension `.{}`", info.extension));
-            confidence = confidence.max(DetectionConfidence::High);
+            confidence = confidence.max(info.confidence);
         }
     }
 
@@ -697,7 +697,7 @@ pub fn identify_log(path: &std::path::Path) -> Option<LogInfo> {
     if let Some(info) = analyze_extension(path) {
         if info.class == ExtensionClass::Log {
             reasons.push(format!("log extension `.{}`", info.extension));
-            confidence = confidence.max(DetectionConfidence::High);
+            confidence = confidence.max(info.confidence);
         }
     }
 
@@ -1470,7 +1470,7 @@ mod tests {
         let info = identify_cache(Path::new("/home/u/app/data.cache")).expect("identified");
 
         assert!(info.is_cache());
-        assert_eq!(info.confidence, DetectionConfidence::High);
+        assert_eq!(info.confidence, DetectionConfidence::Medium);
         assert!(info.reasons.iter().any(|r| r.contains("cache")));
     }
 
@@ -1526,7 +1526,7 @@ mod tests {
         let info = identify_log(Path::new("/home/u/app/output.log")).expect("identified");
 
         assert!(info.is_log());
-        assert_eq!(info.confidence, DetectionConfidence::High);
+        assert_eq!(info.confidence, DetectionConfidence::Medium);
         assert!(info.reasons.iter().any(|r| r.contains("log")));
     }
 

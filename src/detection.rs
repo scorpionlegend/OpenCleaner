@@ -49,15 +49,37 @@ impl Detection {
 }
 
 /// Combines rule and metadata evidence into categorized detections.
+///
+/// False-positive prevention is built in:
+///
+/// - protected roots (filesystem roots, the home directory, and the
+///   platform's temp/cache/log roots) are never flagged;
+/// - user-supplied exclusion patterns are honored;
+/// - detections below [`Detector::min_confidence`] are dropped (default
+///   [`DetectionConfidence::Medium`]);
+/// - non-high-confidence detections of files modified very recently are
+///   dropped (default grace period: one hour), because such files may be in
+///   active use.
 #[derive(Debug, Clone)]
 pub struct Detector {
     rules: RuleSet,
+    min_confidence: DetectionConfidence,
+    exclusions: Vec<String>,
+    recent_grace: Option<std::time::Duration>,
 }
 
 impl Detector {
-    /// Create a detector with a custom rule set.
+    /// Default recency grace period.
+    pub const DEFAULT_RECENT_GRACE: std::time::Duration = std::time::Duration::from_secs(60 * 60);
+
+    /// Create a detector with a custom rule set and the default safeguards.
     pub fn new(rules: RuleSet) -> Self {
-        Detector { rules }
+        Detector {
+            rules,
+            min_confidence: DetectionConfidence::Medium,
+            exclusions: Vec::new(),
+            recent_grace: Some(Detector::DEFAULT_RECENT_GRACE),
+        }
     }
 
     /// Create a detector with the built-in rule set.
@@ -73,6 +95,47 @@ impl Detector {
     /// Add a rule.
     pub fn add_rule(&mut self, rule: crate::rules::JunkRule) {
         self.rules.add_rule(rule);
+    }
+
+    /// The minimum confidence required to report a detection.
+    pub fn min_confidence(&self) -> DetectionConfidence {
+        self.min_confidence
+    }
+
+    /// Set the minimum confidence required to report a detection.
+    #[must_use]
+    pub fn with_min_confidence(mut self, min_confidence: DetectionConfidence) -> Self {
+        self.min_confidence = min_confidence;
+        self
+    }
+
+    /// The configured exclusion patterns.
+    pub fn exclusions(&self) -> &[String] {
+        &self.exclusions
+    }
+
+    /// Exclude paths containing `pattern` (case-insensitive substring).
+    #[must_use]
+    pub fn with_exclusion(mut self, pattern: impl Into<String>) -> Self {
+        self.exclusions.push(pattern.into());
+        self
+    }
+
+    /// Add an exclusion pattern in place.
+    pub fn add_exclusion(&mut self, pattern: impl Into<String>) {
+        self.exclusions.push(pattern.into());
+    }
+
+    /// The recency grace period, if any.
+    pub fn recent_grace(&self) -> Option<std::time::Duration> {
+        self.recent_grace
+    }
+
+    /// Set (or disable with `None`) the recency grace period.
+    #[must_use]
+    pub fn with_recent_grace(mut self, grace: Option<std::time::Duration>) -> Self {
+        self.recent_grace = grace;
+        self
     }
 
     /// Detect junk for a path, reading its metadata when possible.
@@ -98,8 +161,8 @@ impl Detector {
         path: &Path,
         metadata: Option<&FileMetadata>,
     ) -> Option<Detection> {
-        // Safety: never flag a protected system directory.
-        if crate::platform::operations().is_system_dir(path) {
+        // Safety: never flag protected paths (system dirs, roots, home, ...).
+        if Self::is_protected_path(path) || self.is_excluded(path) {
             return None;
         }
 
@@ -177,11 +240,70 @@ impl Detector {
         ordered.sort_by_key(|entry| std::cmp::Reverse(entry.1));
         let reasons = ordered.into_iter().map(|(_, _, reason)| reason).collect();
 
+        // Confidence gate: weak evidence is not reported by default.
+        if confidence < self.min_confidence {
+            return None;
+        }
+
+        // Recency grace: a recently modified file may be in active use. High
+        // confidence matches (explicit junk extensions in temp dirs) are
+        // still reported.
+        if confidence < DetectionConfidence::High {
+            if let Some(grace) = self.recent_grace {
+                if metadata.is_some_and(|metadata| metadata.age().is_some_and(|age| age < grace)) {
+                    return None;
+                }
+            }
+        }
+
         Some(Detection {
             category,
             confidence,
             reasons,
         })
+    }
+
+    /// Whether a path must never be flagged.
+    fn is_protected_path(path: &Path) -> bool {
+        let operations = crate::platform::operations();
+
+        // System directories.
+        if operations.is_system_dir(path) {
+            return true;
+        }
+
+        // Filesystem roots have no parent.
+        if path.parent().is_none() {
+            return true;
+        }
+
+        // The home directory itself.
+        for variable in ["HOME", "USERPROFILE"] {
+            if let Some(home) = std::env::var_os(variable).map(PathBuf::from) {
+                if operations.paths_equal(path, &home) {
+                    return true;
+                }
+            }
+        }
+
+        // Platform temp/cache/log roots: clean their contents, never the root.
+        let roots = crate::platform::temp_dirs()
+            .into_iter()
+            .chain(crate::platform::cache_dirs())
+            .chain(crate::platform::log_dirs());
+
+        roots
+            .into_iter()
+            .any(|root| operations.paths_equal(path, &root))
+    }
+
+    /// Whether a path matches a user exclusion pattern.
+    fn is_excluded(&self, path: &Path) -> bool {
+        let path = path.to_string_lossy().to_lowercase();
+
+        self.exclusions
+            .iter()
+            .any(|pattern| path.contains(&pattern.to_lowercase()))
     }
 }
 
@@ -327,5 +449,66 @@ mod tests {
         let summary = detection.summary();
         assert!(summary.contains("temporary"));
         assert!(summary.contains("high"));
+    }
+
+    #[test]
+    fn low_confidence_detections_are_filtered_by_default() {
+        // A `.bak` backup in an ordinary directory only has low-confidence evidence.
+        let detector = Detector::default();
+        assert!(detector.detect("/home/user/projects/notes.bak").is_none());
+
+        let permissive = Detector::default()
+            .with_min_confidence(DetectionConfidence::Low)
+            .with_recent_grace(None);
+        assert!(permissive.detect("/home/user/projects/notes.bak").is_some());
+    }
+
+    #[test]
+    fn exclusions_prevent_detection() {
+        let detector = Detector::default().with_exclusion("KeepMe");
+
+        assert!(
+            detector
+                .detect(temp_dir().join("keepme").join("session.tmp"))
+                .is_none(),
+            "exclusion matching is case-insensitive"
+        );
+        assert!(
+            detector
+                .detect(temp_dir().join("other").join("session.tmp"))
+                .is_some()
+        );
+    }
+
+    #[test]
+    fn protected_roots_are_never_flagged() {
+        let detector = Detector::default();
+
+        // The temp root itself is protected; its contents are not.
+        assert!(detector.detect(temp_dir()).is_none());
+        assert!(detector.detect(temp_dir().join("session.tmp")).is_some());
+
+        if let Some(home) = std::env::var_os("HOME").or_else(|| std::env::var_os("USERPROFILE")) {
+            let home = PathBuf::from(home);
+            assert!(detector.detect(&home).is_none(), "home dir is protected");
+        }
+    }
+
+    #[test]
+    fn recently_modified_files_need_high_confidence() {
+        let path = temp_dir().join(format!("opencleaner-recent-{}.log", std::process::id()));
+        std::fs::write(&path, b"x").expect("write");
+
+        // `.log` in the temp dir: medium confidence, modified just now.
+        let detector = Detector::default();
+        assert!(
+            detector.detect(&path).is_none(),
+            "recent medium-confidence file is skipped"
+        );
+
+        let permissive = Detector::default().with_recent_grace(None);
+        assert!(permissive.detect(&path).is_some());
+
+        std::fs::remove_file(&path).expect("cleanup");
     }
 }
