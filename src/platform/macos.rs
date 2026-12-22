@@ -1,10 +1,31 @@
 //! macOS-specific platform functionality for `OpenCleaner`.
+//!
+//! Uses the standard macOS locations (`$TMPDIR`, `~/Library/Caches`,
+//! `~/Library/Logs`, `/Library/...`) and honors `XDG_CACHE_HOME` when set.
 
 use crate::platform::{Platform, PlatformOperations};
 use std::env;
 use std::path::{Path, PathBuf};
 
+/// Directory prefixes that must never be cleaned automatically.
+///
+/// `/var` (and its `/private/var` target) is intentionally not guarded:
+/// per-user temporary directories and logs live below it.
+const SYSTEM_PREFIXES: &[&str] = &[
+    "/System",
+    "/Library",
+    "/bin",
+    "/cores",
+    "/dev",
+    "/etc",
+    "/opt",
+    "/private/etc",
+    "/sbin",
+    "/usr",
+];
+
 /// macOS platform-specific operations.
+#[derive(Debug, Default, Clone, Copy)]
 pub struct Macos;
 
 impl PlatformOperations for Macos {
@@ -12,91 +33,170 @@ impl PlatformOperations for Macos {
         Platform::Macos
     }
 
-    /// Discover temporary directories relevant for junk cleaning on macOS.
+    /// Temporary directories relevant for junk cleaning on macOS.
     fn temp_dirs(&self) -> Vec<PathBuf> {
         let mut dirs = Vec::new();
 
-        // $TMPDIR environment variable
-        if let Some(tmpdir) = env::var_os("TMPDIR") {
-            dirs.push(PathBuf::from(tmpdir));
+        // Per-user temporary directory, e.g. /var/folders/.../T/
+        if let Some(tmp) = env_path("TMPDIR") {
+            push_unique(&mut dirs, tmp);
         }
 
-        // /tmp
-        dirs.push(PathBuf::from("/tmp"));
-
-        // ~/Library/Caches (user cache)
-        if let Some(home) = home_dir() {
-            dirs.push(home.join("Library").join("Caches"));
-        }
-
-        // /private/tmp
-        dirs.push(PathBuf::from("/private/tmp"));
+        push_unique(&mut dirs, PathBuf::from("/tmp"));
+        push_unique(&mut dirs, PathBuf::from("/private/tmp"));
+        push_unique(&mut dirs, PathBuf::from("/var/tmp"));
 
         dirs
     }
 
-    /// Discover cache directories relevant for junk cleaning on macOS.
+    /// Cache directories relevant for junk cleaning on macOS.
     fn cache_dirs(&self) -> Vec<PathBuf> {
         let mut dirs = Vec::new();
 
-        // $XDG_CACHE_HOME if set, otherwise ~/Library/Caches
-        if let Some(cachehome) = env::var_os("XDG_CACHE_HOME") {
-            dirs.push(PathBuf::from(cachehome));
-        } else if let Some(home) = home_dir() {
-            dirs.push(home.join("Library").join("Caches"));
+        if let Some(cache) = macos_cache_dir() {
+            push_unique(&mut dirs, cache);
         }
 
-        // /tmp (also used for cache)
-        dirs.push(PathBuf::from("/tmp"));
+        // System-wide cache.
+        push_unique(&mut dirs, PathBuf::from("/Library/Caches"));
 
         dirs
     }
 
-    /// Discover log directories relevant for junk cleaning on macOS.
+    /// Log directories relevant for junk cleaning on macOS.
     fn log_dirs(&self) -> Vec<PathBuf> {
         let mut dirs = Vec::new();
 
-        // ~/Library/Logs
-        if let Some(home) = home_dir() {
-            dirs.push(home.join("Library").join("Logs"));
+        if let Some(library) = macos_library_dir() {
+            push_unique(&mut dirs, library.join("Logs"));
+            push_unique(&mut dirs, library.join("Logs").join("DiagnosticReports"));
         }
 
-        // /var/log
-        dirs.push(PathBuf::from("/var/log"));
-
-        // Apple System logs
-        dirs.push(PathBuf::from("/Library/Logs"));
+        push_unique(&mut dirs, PathBuf::from("/Library/Logs"));
+        push_unique(&mut dirs, PathBuf::from("/var/log"));
 
         dirs
     }
 
     /// Normalize a macOS path.
+    ///
+    /// Rebuilds the path from its components, collapsing redundant
+    /// separators and `.` segments.
     fn normalize_path(&self, path: &Path) -> PathBuf {
-        // macOS paths are already normalized
-        path.to_path_buf()
+        path.components().collect()
     }
 
-    /// Check if a path is a system directory that should be avoided.
+    /// Check whether a path belongs to a protected macOS system location.
+    ///
+    /// The match is boundary-aware: `/Library` is protected but `/LibraryFoo`
+    /// is not.
     fn is_system_dir(&self, path: &Path) -> bool {
-        let system_prefixes = ["/System", "/Library", "/usr", "/bin", "/sbin"];
+        let candidate = path.to_string_lossy();
 
-        system_prefixes
+        SYSTEM_PREFIXES
             .iter()
-            .any(|prefix| path.to_string_lossy().starts_with(prefix))
+            .any(|prefix| candidate == *prefix || candidate.starts_with(&format!("{prefix}/")))
     }
 
-    /// Get platform-specific permission requirements.
+    /// Platform-specific permission requirements.
     fn permission_requirements(&self) -> Vec<&'static str> {
         vec![
             "Read permission required for file analysis",
             "Write permission required for file deletion",
-            "May require admin privileges for system directory cleaning",
-            "File locking may prevent deletion of in-use files (common on macOS)",
+            "Administrator privileges may be required for system directories",
+            "File locking is common on macOS and may prevent deletion of in-use files",
+            "Full Disk Access may be required to inspect some protected locations",
         ]
     }
 }
 
-/// Get the user's home directory on macOS.
-pub fn home_dir() -> Option<PathBuf> {
-    env::var("HOME").ok().map(PathBuf::from)
+/// Read an environment variable as a path.
+fn env_path(variable: &str) -> Option<PathBuf> {
+    env::var_os(variable).map(PathBuf::from)
+}
+
+/// Append a path if it is not present yet.
+fn push_unique(dirs: &mut Vec<PathBuf>, path: PathBuf) {
+    if !dirs.contains(&path) {
+        dirs.push(path);
+    }
+}
+
+/// The user's home directory (`$HOME`).
+pub fn macos_home_dir() -> Option<PathBuf> {
+    env_path("HOME")
+}
+
+/// The user's `~/Library` directory.
+pub fn macos_library_dir() -> Option<PathBuf> {
+    macos_home_dir().map(|home| home.join("Library"))
+}
+
+/// Cache directory: `$XDG_CACHE_HOME` or `~/Library/Caches`.
+pub fn macos_cache_dir() -> Option<PathBuf> {
+    env_path("XDG_CACHE_HOME").or_else(|| macos_library_dir().map(|library| library.join("Caches")))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn ops() -> Macos {
+        Macos
+    }
+
+    #[test]
+    fn platform_is_macos() {
+        assert_eq!(ops().platform(), Platform::Macos);
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn temp_dirs_are_discovered() {
+        assert_ne!(ops().temp_dirs().len(), 0);
+    }
+
+    #[test]
+    fn system_directories_are_protected() {
+        assert!(ops().is_system_dir(Path::new("/System/Library")));
+        assert!(ops().is_system_dir(Path::new("/Library/Logs")));
+        assert!(ops().is_system_dir(Path::new("/usr/bin")));
+        assert!(ops().is_system_dir(Path::new("/etc")));
+        assert!(ops().is_system_dir(Path::new("/private/etc")));
+    }
+
+    #[test]
+    fn boundary_aware_prefix_matching() {
+        assert!(!ops().is_system_dir(Path::new("/LibraryFoo")));
+        assert!(!ops().is_system_dir(Path::new("/Users/alice")));
+        assert!(!ops().is_system_dir(Path::new("relative/path")));
+        // Temporary and log locations below /var remain cleanable.
+        assert!(!ops().is_system_dir(Path::new("/var/folders/abc/T")));
+        assert!(!ops().is_system_dir(Path::new("/var/log")));
+    }
+
+    #[test]
+    fn normalize_path_is_idempotent() {
+        let normalized = ops().normalize_path(Path::new("/tmp//dir/./file.txt"));
+
+        assert!(!normalized.as_os_str().is_empty());
+        assert_eq!(normalized, ops().normalize_path(&normalized));
+    }
+
+    #[test]
+    fn cache_dir_prefers_xdg_when_set() {
+        if let Some(xdg) = env_path("XDG_CACHE_HOME") {
+            assert_eq!(macos_cache_dir(), Some(xdg));
+        } else if macos_library_dir().is_some() {
+            let cache = macos_cache_dir().expect("Library implies a cache dir");
+            assert!(cache.ends_with("Caches"));
+        }
+    }
+
+    #[test]
+    fn permission_requirements_are_documented() {
+        let requirements = ops().permission_requirements();
+        assert_ne!(requirements.len(), 0);
+        assert!(requirements.iter().any(|r| r.contains("locking")));
+    }
 }
