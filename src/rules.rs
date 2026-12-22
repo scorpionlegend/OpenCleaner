@@ -318,6 +318,90 @@ pub struct MetadataAnalysis {
     pub readonly: bool,
     /// Lowercased file extension, if any.
     pub extension: Option<String>,
+    /// Classification of the extension, if any.
+    pub extension_class: Option<ExtensionClass>,
+}
+
+/// Classification of a file extension.
+///
+/// An extension is a hint, never proof: callers must combine it with
+/// metadata before treating a file as junk.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum ExtensionClass {
+    /// Temporary or in-progress files (`tmp`, `swp`, `part`, ...).
+    Temporary,
+    /// Log and crash-dump files (`log`, `dmp`, ...).
+    Log,
+    /// Cache and thumbnail files (`cache`, `thumb`, ...).
+    Cache,
+    /// Backup files (`bak`, `old`, `orig`, ...).
+    Backup,
+    /// Unknown or unremarkable extension.
+    Other,
+}
+
+impl ExtensionClass {
+    /// Classify an extension, with or without a leading dot (case-insensitive).
+    pub fn classify(extension: &str) -> Self {
+        let extension = extension.trim_start_matches('.').to_lowercase();
+
+        match extension.as_str() {
+            "tmp" | "temp" | "swp" | "swo" | "part" | "partial" | "crdownload" => {
+                ExtensionClass::Temporary
+            }
+            "log" | "dmp" | "mdmp" => ExtensionClass::Log,
+            "cache" | "thumb" | "thumbdata" => ExtensionClass::Cache,
+            "bak" | "old" | "orig" | "rej" => ExtensionClass::Backup,
+            _ => ExtensionClass::Other,
+        }
+    }
+
+    /// Short lowercase label.
+    pub fn label(self) -> &'static str {
+        match self {
+            ExtensionClass::Temporary => "temporary",
+            ExtensionClass::Log => "log",
+            ExtensionClass::Cache => "cache",
+            ExtensionClass::Backup => "backup",
+            ExtensionClass::Other => "other",
+        }
+    }
+
+    /// Base confidence suggested by this class alone.
+    pub fn confidence(self) -> DetectionConfidence {
+        match self {
+            ExtensionClass::Temporary => DetectionConfidence::High,
+            ExtensionClass::Log | ExtensionClass::Cache => DetectionConfidence::Medium,
+            ExtensionClass::Backup | ExtensionClass::Other => DetectionConfidence::Low,
+        }
+    }
+}
+
+/// Result of analyzing a file extension.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ExtensionInfo {
+    /// Lowercased extension without the dot.
+    pub extension: String,
+    /// Classification of the extension.
+    pub class: ExtensionClass,
+    /// Confidence suggested by the extension alone.
+    pub confidence: DetectionConfidence,
+}
+
+/// Analyze a path's extension.
+///
+/// Returns `None` when the path has no extension. The result is only a hint:
+/// combine it with [`FileMetadata`] before treating a file as junk.
+pub fn analyze_extension(path: &std::path::Path) -> Option<ExtensionInfo> {
+    let extension = path.extension()?.to_string_lossy().to_lowercase();
+    let class = ExtensionClass::classify(&extension);
+
+    Some(ExtensionInfo {
+        confidence: class.confidence(),
+        extension,
+        class,
+    })
 }
 
 /// Usage/access information for a file.
@@ -400,6 +484,7 @@ impl FileMetadata {
             symlink: self.is_symlink,
             readonly: self.readonly,
             extension: self.extension(),
+            extension_class: analyze_extension(&self.path).map(|info| info.class),
         }
     }
 }
@@ -667,5 +752,60 @@ mod tests {
 
         std::fs::remove_file(&link).expect("cleanup link");
         std::fs::remove_file(&target).expect("cleanup target");
+    }
+
+    #[test]
+    fn extension_classification_is_case_insensitive() {
+        assert_eq!(ExtensionClass::classify(".TMP"), ExtensionClass::Temporary);
+        assert_eq!(ExtensionClass::classify("LOG"), ExtensionClass::Log);
+        assert_eq!(ExtensionClass::classify("Cache"), ExtensionClass::Cache);
+        assert_eq!(ExtensionClass::classify("bak"), ExtensionClass::Backup);
+        assert_eq!(ExtensionClass::classify("rs"), ExtensionClass::Other);
+    }
+
+    #[test]
+    fn extension_classes_have_labels_and_confidence() {
+        assert_eq!(ExtensionClass::Temporary.label(), "temporary");
+        assert_eq!(
+            ExtensionClass::Temporary.confidence(),
+            DetectionConfidence::High
+        );
+        assert_eq!(
+            ExtensionClass::Other.confidence(),
+            DetectionConfidence::Low,
+            "an unknown extension is never high confidence"
+        );
+    }
+
+    #[test]
+    fn analyze_extension_returns_none_without_extension() {
+        assert!(analyze_extension(Path::new("README")).is_none());
+        assert!(analyze_extension(Path::new("archive.tar.gz")).is_some());
+    }
+
+    #[test]
+    fn analyze_extension_reports_class_and_confidence() {
+        let info = analyze_extension(Path::new("/tmp/session.TMP")).expect("has extension");
+
+        assert_eq!(info.extension, "tmp");
+        assert_eq!(info.class, ExtensionClass::Temporary);
+        assert_eq!(info.confidence, DetectionConfidence::High);
+
+        let unknown = analyze_extension(Path::new("main.rs")).expect("has extension");
+        assert_eq!(unknown.class, ExtensionClass::Other);
+        assert_eq!(unknown.confidence, DetectionConfidence::Low);
+    }
+
+    #[test]
+    fn metadata_analysis_includes_extension_class() {
+        let path = temp_file("analysis.tmp");
+        std::fs::write(&path, b"x").expect("write");
+
+        let analysis = FileMetadata::from_path(&path).expect("metadata").analyze();
+
+        assert_eq!(analysis.extension.as_deref(), Some("tmp"));
+        assert_eq!(analysis.extension_class, Some(ExtensionClass::Temporary));
+
+        std::fs::remove_file(&path).expect("cleanup");
     }
 }
