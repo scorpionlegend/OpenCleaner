@@ -18,27 +18,39 @@ use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 
 /// Scans directory trees for potential junk.
+///
+/// Traversal is iterative and reads each entry's metadata once. Directory
+/// entries provide their file type for free, so symlinks are skipped without
+/// an extra `stat` call when links are not followed.
 #[derive(Debug, Clone)]
 pub struct Scanner {
     detector: Detector,
     config: ScanConfig,
-    exclusions: Vec<String>,
+    /// Exclusion patterns, lowercased once at construction.
+    exclusion_patterns: Vec<String>,
 }
 
 impl Scanner {
     /// Create a scanner.
     pub fn new(detector: Detector, config: ScanConfig) -> Self {
+        let exclusion_patterns = config
+            .exclusion_rules
+            .iter()
+            .map(|pattern| pattern.to_lowercase())
+            .collect();
+
         Scanner {
             detector,
             config,
-            exclusions: Vec::new(),
+            exclusion_patterns,
         }
     }
 
     /// Add path exclusion patterns (case-insensitive substrings).
     #[must_use]
     pub fn with_exclusions(mut self, exclusions: impl IntoIterator<Item = String>) -> Self {
-        self.exclusions.extend(exclusions);
+        self.exclusion_patterns
+            .extend(exclusions.into_iter().map(|pattern| pattern.to_lowercase()));
         self
     }
 
@@ -76,12 +88,21 @@ impl Scanner {
         }
 
         let mut visited: HashSet<PathBuf> = HashSet::new();
-        let mut stack: Vec<(PathBuf, usize)> = vec![(root.to_path_buf(), 0)];
+        let mut stack: Vec<(PathBuf, usize, Option<std::fs::FileType>)> =
+            vec![(root.to_path_buf(), 0, Some(root_metadata.file_type()))];
 
-        while let Some((path, depth)) = stack.pop() {
+        while let Some((path, depth, file_type)) = stack.pop() {
             // Safety: never enter protected system directories.
             if crate::platform::operations().is_system_dir(&path) {
                 continue;
+            }
+
+            // Symlinks are cheap to reject with the directory entry's type.
+            if let Some(file_type) = file_type {
+                if file_type.is_symlink() && !self.config.follow_symlinks {
+                    result.record_scanned(1);
+                    continue;
+                }
             }
 
             let metadata = match FileMetadata::from_path(&path) {
@@ -103,12 +124,16 @@ impl Scanner {
                 continue;
             }
 
-            // Directories can be junk too (e.g. a stale `Temp` folder).
             result.record_scanned(1);
-            if !self.is_excluded(&path) {
-                if let Some(detection) = self.detector.detect_metadata(&metadata) {
-                    result.push(detection.to_junk_item(&path, metadata.size));
-                }
+
+            // Excluded directories are skipped entirely (no detection, no descent).
+            if self.is_excluded(&path) {
+                continue;
+            }
+
+            // Directories can be junk too (e.g. a stale `Temp` folder).
+            if let Some(detection) = self.detector.detect_metadata(&metadata) {
+                result.push(detection.to_junk_item(&path, metadata.size));
             }
 
             // Cycle protection when following links.
@@ -137,14 +162,20 @@ impl Scanner {
 
             match std::fs::read_dir(&path) {
                 Ok(entries) => {
-                    let mut children: Vec<PathBuf> = entries
-                        .filter_map(std::result::Result::ok)
-                        .map(|entry| entry.path())
-                        .collect();
+                    let mut children: Vec<(PathBuf, Option<std::fs::FileType>)> = Vec::new();
+                    for entry in entries {
+                        match entry {
+                            Ok(entry) => {
+                                // `file_type` is free on most platforms.
+                                children.push((entry.path(), entry.file_type().ok()));
+                            }
+                            Err(error) => result.record_error(&path, error.to_string()),
+                        }
+                    }
                     // Sort for deterministic order (the stack reverses it).
-                    children.sort();
-                    for child in children.into_iter().rev() {
-                        stack.push((child, depth + 1));
+                    children.sort_by(|a, b| a.0.cmp(&b.0));
+                    for (child, file_type) in children.into_iter().rev() {
+                        stack.push((child, depth + 1, file_type));
                     }
                 }
                 Err(error) => result.record_error(&path, error.to_string()),
@@ -207,10 +238,9 @@ impl Scanner {
     fn is_excluded(&self, path: &Path) -> bool {
         let path = path.to_string_lossy().to_lowercase();
 
-        self.exclusions
+        self.exclusion_patterns
             .iter()
-            .chain(self.config.exclusion_rules.iter())
-            .any(|pattern| path.contains(&pattern.to_lowercase()))
+            .any(|pattern| path.contains(pattern))
     }
 }
 
@@ -374,6 +404,59 @@ mod tests {
                 .iter()
                 .any(|item| item.path().to_string_lossy().contains("other"))
         );
+
+        fs::remove_dir_all(&base).expect("cleanup");
+    }
+
+    #[test]
+    fn excluded_directories_are_not_traversed() {
+        let base = workspace("excluded-dir");
+        write(
+            &base.join("skipme").join("nested").join("session.tmp"),
+            b"x",
+        );
+        write(&base.join("other").join("session.tmp"), b"x");
+
+        let config = ScanConfig {
+            exclusion_rules: vec!["skipme".to_string()],
+            ..ScanConfig::default()
+        };
+        let scanned = scanner(config).scan(&base).expect("scan");
+
+        assert!(
+            !scanned
+                .items()
+                .iter()
+                .any(|item| item.path().to_string_lossy().contains("skipme")),
+            "excluded directories must not be traversed"
+        );
+        assert!(
+            scanned
+                .items()
+                .iter()
+                .any(|item| item.path().to_string_lossy().contains("other"))
+        );
+
+        fs::remove_dir_all(&base).expect("cleanup");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn symlinks_are_not_followed_by_default() {
+        let base = workspace("symlink-default");
+        write(&base.join("real").join("target.tmp"), b"x");
+        std::os::unix::fs::symlink(base.join("real"), base.join("link")).expect("create symlink");
+
+        let scanned = scanner(ScanConfig::default()).scan(&base).expect("scan");
+
+        // The real file is found exactly once: the link is not traversed.
+        let matches = scanned
+            .items()
+            .iter()
+            .filter(|item| item.path().to_string_lossy().ends_with("target.tmp"))
+            .count();
+        assert_eq!(matches, 1);
+        assert_eq!(scanned.errors().len(), 0);
 
         fs::remove_dir_all(&base).expect("cleanup");
     }
