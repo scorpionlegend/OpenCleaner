@@ -126,6 +126,44 @@ impl PlatformOperations for Windows {
             "File locking may prevent deletion of in-use files",
         ]
     }
+
+    /// Validate a Windows path component.
+    ///
+    /// Rejects reserved device names (`CON`, `NUL`, `COM1`, ...), forbidden
+    /// characters and trailing dots or spaces (which Windows silently strips).
+    fn is_valid_component(&self, name: &str) -> bool {
+        if name.is_empty() || name.contains('\0') {
+            return false;
+        }
+        if name
+            .chars()
+            .any(|c| matches!(c, '<' | '>' | ':' | '"' | '|' | '?' | '*'))
+        {
+            return false;
+        }
+        if name.ends_with(' ') || name.ends_with('.') {
+            return false;
+        }
+
+        let stem = name.split('.').next().unwrap_or(name).trim_end();
+        !is_reserved_device_name(stem)
+    }
+
+    /// Windows historically limits paths to `MAX_PATH` (260) unless long-path
+    /// support is enabled.
+    fn max_path_length(&self) -> Option<usize> {
+        Some(260)
+    }
+}
+
+/// Windows reserved device names, case-insensitive.
+fn is_reserved_device_name(name: &str) -> bool {
+    let name = name.to_ascii_uppercase();
+
+    matches!(name.as_str(), "CON" | "PRN" | "AUX" | "NUL")
+        || (name.len() == 4
+            && (name.starts_with("COM") || name.starts_with("LPT"))
+            && name[3..].chars().all(|c| ('1'..='9').contains(&c)))
 }
 
 /// Prefixes of directories that must never be cleaned automatically.
@@ -248,5 +286,40 @@ mod tests {
         let requirements = ops().permission_requirements();
         assert_ne!(requirements.len(), 0);
         assert!(requirements.iter().any(|r| r.contains("Administrator")));
+    }
+
+    #[test]
+    fn reserved_device_names_are_rejected() {
+        let ops = ops();
+        for name in ["CON", "con", "NUL.txt", "COM1", "lpt9.log"] {
+            assert!(!ops.is_valid_component(name), "{name} must be rejected");
+        }
+        for name in ["console.txt", "COM0", "my-file.txt"] {
+            assert!(ops.is_valid_component(name), "{name} must be accepted");
+        }
+    }
+
+    #[test]
+    fn forbidden_characters_and_trailing_dots_are_rejected() {
+        let ops = ops();
+        for name in [
+            "a<b",
+            "a>b",
+            "a:b",
+            "a\"b",
+            "a|b",
+            "a?b",
+            "a*b",
+            "trailing.",
+            "trailing ",
+            "",
+        ] {
+            assert!(!ops.is_valid_component(name), "{name} must be rejected");
+        }
+    }
+
+    #[test]
+    fn max_path_length_is_max_path() {
+        assert_eq!(ops().max_path_length(), Some(260));
     }
 }

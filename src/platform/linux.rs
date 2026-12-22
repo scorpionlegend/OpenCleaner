@@ -116,6 +116,18 @@ impl PlatformOperations for Linux {
             "File locking may prevent deletion of in-use files",
         ]
     }
+
+    /// Validate a Linux path component.
+    ///
+    /// Only `/` and NUL are forbidden in names; almost everything else is legal.
+    fn is_valid_component(&self, name: &str) -> bool {
+        !name.is_empty() && !name.contains('/') && !name.contains('\0')
+    }
+
+    /// `PATH_MAX` on Linux.
+    fn max_path_length(&self) -> Option<usize> {
+        Some(4096)
+    }
 }
 
 /// Read an environment variable as a path.
@@ -215,5 +227,21 @@ mod tests {
         let requirements = ops().permission_requirements();
         assert_ne!(requirements.len(), 0);
         assert!(requirements.iter().any(|r| r.contains("Root")));
+    }
+
+    #[test]
+    fn path_components_allow_unix_names() {
+        let ops = ops();
+        assert!(ops.is_valid_component("CON"), "reserved on Windows only");
+        assert!(ops.is_valid_component("a:b"));
+        assert!(ops.is_valid_component("with spaces"));
+        assert!(!ops.is_valid_component(""));
+        assert!(!ops.is_valid_component("a/b"));
+        assert!(!ops.is_valid_component("a\0b"));
+    }
+
+    #[test]
+    fn path_max_is_reported() {
+        assert_eq!(ops().max_path_length(), Some(4096));
     }
 }

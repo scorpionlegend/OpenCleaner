@@ -129,6 +129,18 @@ impl PlatformOperations for Macos {
             "Full Disk Access may be required to inspect some protected locations",
         ]
     }
+
+    /// Validate a macOS path component.
+    ///
+    /// Only `/` and NUL are forbidden in names; `:` is legal at the POSIX layer.
+    fn is_valid_component(&self, name: &str) -> bool {
+        !name.is_empty() && !name.contains('/') && !name.contains('\0')
+    }
+
+    /// `PATH_MAX` on macOS.
+    fn max_path_length(&self) -> Option<usize> {
+        Some(1024)
+    }
 }
 
 /// Read an environment variable as a path.
@@ -224,5 +236,20 @@ mod tests {
         let requirements = ops().permission_requirements();
         assert_ne!(requirements.len(), 0);
         assert!(requirements.iter().any(|r| r.contains("locking")));
+    }
+
+    #[test]
+    fn path_components_allow_posix_names() {
+        let ops = ops();
+        assert!(ops.is_valid_component("CON"), "reserved on Windows only");
+        assert!(ops.is_valid_component("a:b"));
+        assert!(!ops.is_valid_component(""));
+        assert!(!ops.is_valid_component("a/b"));
+        assert!(!ops.is_valid_component("a\0b"));
+    }
+
+    #[test]
+    fn path_max_is_reported() {
+        assert_eq!(ops().max_path_length(), Some(1024));
     }
 }

@@ -112,6 +112,10 @@ pub trait PlatformOperations: Send + Sync {
     fn is_within(&self, base: &Path, candidate: &Path) -> bool;
     /// Check whether a path is a system directory that must not be cleaned.
     fn is_system_dir(&self, path: &Path) -> bool;
+    /// Whether a single path component (file or directory name) is valid.
+    fn is_valid_component(&self, name: &str) -> bool;
+    /// Maximum path length in bytes, when the platform has a fixed limit.
+    fn max_path_length(&self) -> Option<usize>;
     /// Platform-specific permission requirements.
     fn permission_requirements(&self) -> Vec<&'static str>;
 }
@@ -158,6 +162,14 @@ impl PlatformOperations for UnsupportedPlatform {
 
     fn is_system_dir(&self, _path: &Path) -> bool {
         true
+    }
+
+    fn is_valid_component(&self, name: &str) -> bool {
+        !name.is_empty()
+    }
+
+    fn max_path_length(&self) -> Option<usize> {
+        None
     }
 
     fn permission_requirements(&self) -> Vec<&'static str> {
@@ -223,6 +235,157 @@ pub fn paths_equal(a: &Path, b: &Path) -> bool {
 /// Used to keep cleaning operations inside an approved filesystem boundary.
 pub fn is_within(base: &Path, candidate: &Path) -> bool {
     operations().is_within(base, candidate)
+}
+
+/// Maximum path length in bytes on the current platform, if any.
+pub fn max_path_length() -> Option<usize> {
+    operations().max_path_length()
+}
+
+/// Whether a path fits within the platform's path length limit.
+pub fn path_fits(path: &Path) -> bool {
+    max_path_length().is_none_or(|max| path.as_os_str().len() <= max)
+}
+
+/// Whether a path is structurally valid on the current platform.
+///
+/// Rejects empty paths, NUL bytes, and components the platform forbids
+/// (reserved names, illegal characters, trailing dots or spaces on Windows).
+pub fn is_valid_path(path: &Path) -> bool {
+    use std::path::Component;
+
+    if path.as_os_str().is_empty() || path.to_string_lossy().contains('\0') {
+        return false;
+    }
+
+    path.components().all(|component| match component {
+        Component::Normal(name) => operations().is_valid_component(&name.to_string_lossy()),
+        _ => true,
+    })
+}
+
+/// Read and write access rights for a path.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct PathAccess {
+    /// The path can be read.
+    pub readable: bool,
+    /// The path can be written to (or created).
+    pub writable: bool,
+}
+
+impl PathAccess {
+    /// Both rights granted.
+    pub fn full() -> Self {
+        PathAccess {
+            readable: true,
+            writable: true,
+        }
+    }
+
+    /// No rights granted.
+    pub fn none() -> Self {
+        PathAccess {
+            readable: false,
+            writable: false,
+        }
+    }
+
+    /// Whether both rights are granted.
+    pub fn is_full(&self) -> bool {
+        self.readable && self.writable
+    }
+}
+
+/// Inspect read and write access for `path`.
+pub fn path_access(path: &Path) -> PathAccess {
+    PathAccess {
+        readable: can_read(path),
+        writable: can_write(path),
+    }
+}
+
+/// Whether the current process can read `path`.
+pub fn can_read(path: &Path) -> bool {
+    match std::fs::metadata(path) {
+        Ok(metadata) if metadata.is_dir() => std::fs::read_dir(path).is_ok(),
+        Ok(_) => std::fs::File::open(path).is_ok(),
+        Err(_) => false,
+    }
+}
+
+/// Whether the current process can write to `path`, or create it.
+///
+/// For existing files this opens the file for writing without truncating it.
+/// For directories the check is best-effort and based on permissions, since
+/// probing would require creating an entry.
+pub fn can_write(path: &Path) -> bool {
+    if path.exists() {
+        let readonly =
+            std::fs::metadata(path).map_or(true, |metadata| metadata.permissions().readonly());
+        if readonly {
+            return false;
+        }
+
+        if path.is_dir() {
+            true
+        } else {
+            std::fs::OpenOptions::new().write(true).open(path).is_ok()
+        }
+    } else {
+        path.parent()
+            .and_then(|parent| std::fs::metadata(parent).ok())
+            .is_some_and(|metadata| metadata.is_dir() && !metadata.permissions().readonly())
+    }
+}
+
+/// Whether `path` is a symbolic link (the link itself is inspected, not its target).
+pub fn is_symlink(path: &Path) -> bool {
+    std::fs::symlink_metadata(path).is_ok_and(|metadata| metadata.file_type().is_symlink())
+}
+
+/// Canonicalize an existing path, attaching the path to any error.
+///
+/// # Errors
+///
+/// Returns [`Error::Filesystem`] when the path cannot be resolved.
+pub fn canonicalize(path: &Path) -> crate::error::Result<PathBuf> {
+    use crate::error::IoResultExt;
+    path.canonicalize().with_fs_context("canonicalize", path)
+}
+
+/// Whether two paths reside on the same filesystem or volume.
+///
+/// Unreadable paths are reported as not sharing a filesystem.
+pub fn same_filesystem(a: &Path, b: &Path) -> bool {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        match (std::fs::metadata(a), std::fs::metadata(b)) {
+            (Ok(metadata_a), Ok(metadata_b)) => metadata_a.dev() == metadata_b.dev(),
+            _ => false,
+        }
+    }
+    #[cfg(windows)]
+    {
+        fn volume(path: &Path) -> Option<std::ffi::OsString> {
+            use std::path::Component;
+            let resolved = path.canonicalize().unwrap_or_else(|_| path.to_path_buf());
+            match resolved.components().next() {
+                Some(Component::Prefix(prefix)) => Some(prefix.as_os_str().to_os_string()),
+                _ => None,
+            }
+        }
+
+        match (volume(a), volume(b)) {
+            (Some(volume_a), Some(volume_b)) => volume_a.eq_ignore_ascii_case(&volume_b),
+            _ => false,
+        }
+    }
+    #[cfg(not(any(unix, windows)))]
+    {
+        let _ = (a, b);
+        false
+    }
 }
 
 /// Normalize paths and remove duplicates while preserving order.
@@ -432,5 +595,89 @@ mod tests {
         let ops = Platform::Other.operations();
         assert!(!ops.is_within(Path::new("/"), Path::new("/anything")));
         assert!(ops.is_system_dir(Path::new("anywhere")));
+    }
+
+    #[test]
+    fn path_validity_uses_platform_rules() {
+        assert!(is_valid_path(Path::new(".")));
+        assert!(!is_valid_path(Path::new("")));
+
+        assert!(
+            Platform::Windows
+                .operations()
+                .is_valid_component("normal.txt")
+        );
+        assert!(!Platform::Windows.operations().is_valid_component("CON"));
+        assert!(Platform::Linux.operations().is_valid_component("CON"));
+        assert!(Platform::Macos.operations().is_valid_component("CON"));
+        assert!(!Platform::Linux.operations().is_valid_component("a/b"));
+    }
+
+    #[test]
+    fn path_length_limits_per_platform() {
+        assert_eq!(Platform::Windows.operations().max_path_length(), Some(260));
+        assert_eq!(Platform::Linux.operations().max_path_length(), Some(4096));
+        assert_eq!(Platform::Macos.operations().max_path_length(), Some(1024));
+
+        let long = PathBuf::from("x".repeat(5000));
+        assert!(
+            !path_fits(&long),
+            "5000 bytes exceeds every supported limit"
+        );
+        assert!(path_fits(Path::new("short/relative/path")));
+    }
+
+    #[test]
+    fn permission_checks_on_existing_and_missing_paths() {
+        let manifest = Path::new(env!("CARGO_MANIFEST_DIR")).join("Cargo.toml");
+        assert!(can_read(&manifest));
+        assert!(path_access(&manifest).readable);
+
+        let missing = manifest.with_file_name("does-not-exist.xyz");
+        assert!(!can_read(&missing));
+    }
+
+    #[test]
+    #[allow(clippy::permissions_set_readonly_false)]
+    fn writable_and_readonly_files_are_distinguished() {
+        let path =
+            std::env::temp_dir().join(format!("opencleaner-access-{}.tmp", std::process::id()));
+        std::fs::write(&path, b"probe").expect("write temp file");
+
+        assert!(can_write(&path));
+
+        let mut permissions = std::fs::metadata(&path).expect("metadata").permissions();
+        permissions.set_readonly(true);
+        std::fs::set_permissions(&path, permissions).expect("set readonly");
+        assert!(!can_write(&path), "read-only file is not writable");
+
+        let mut permissions = std::fs::metadata(&path).expect("metadata").permissions();
+        permissions.set_readonly(false);
+        std::fs::set_permissions(&path, permissions).expect("restore permissions");
+        std::fs::remove_file(&path).expect("cleanup");
+    }
+
+    #[test]
+    fn symlinks_are_not_followed() {
+        assert!(!is_symlink(Path::new("definitely-not-a-symlink")));
+    }
+
+    #[test]
+    fn canonicalize_resolves_existing_paths() {
+        let resolved = canonicalize(&std::env::temp_dir()).expect("temp dir exists");
+        assert!(resolved.is_absolute());
+    }
+
+    #[test]
+    fn canonicalize_reports_missing_paths() {
+        let missing =
+            std::env::temp_dir().join(format!("opencleaner-missing-{}", std::process::id()));
+        assert!(canonicalize(&missing).is_err());
+    }
+
+    #[test]
+    fn identical_paths_share_a_filesystem() {
+        let dir = std::env::temp_dir();
+        assert!(same_filesystem(&dir, &dir));
     }
 }

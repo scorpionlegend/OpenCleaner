@@ -306,6 +306,11 @@ impl Engine {
         crate::platform::operations().is_system_dir(path.as_ref())
     }
 
+    /// Inspect read and write access for `path`.
+    pub fn path_access(&self, path: impl AsRef<Path>) -> crate::platform::PathAccess {
+        crate::platform::path_access(path.as_ref())
+    }
+
     /// Get the active junk detection rule set.
     pub fn rules(&self) -> &RuleSet {
         &self.rules
