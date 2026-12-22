@@ -86,16 +86,37 @@ impl PlatformOperations for Macos {
         path.components().collect()
     }
 
+    /// Compare two paths ignoring case.
+    ///
+    /// APFS and HFS+ are case-insensitive (but case-preserving) by default.
+    fn paths_equal(&self, a: &Path, b: &Path) -> bool {
+        normalize_for_compare(&self.normalize_path(a))
+            == normalize_for_compare(&self.normalize_path(b))
+    }
+
+    /// Whether `candidate` is equal to or inside `base` (case-insensitive).
+    fn is_within(&self, base: &Path, candidate: &Path) -> bool {
+        let base = normalize_for_compare(&self.normalize_path(base));
+        let base = base.trim_end_matches('/');
+        if base.is_empty() {
+            return false;
+        }
+
+        let candidate = normalize_for_compare(&self.normalize_path(candidate));
+        candidate == base || candidate.starts_with(&format!("{base}/"))
+    }
+
     /// Check whether a path belongs to a protected macOS system location.
     ///
     /// The match is boundary-aware: `/Library` is protected but `/LibraryFoo`
     /// is not.
     fn is_system_dir(&self, path: &Path) -> bool {
-        let candidate = path.to_string_lossy();
+        let candidate = normalize_for_compare(path);
 
-        SYSTEM_PREFIXES
-            .iter()
-            .any(|prefix| candidate == *prefix || candidate.starts_with(&format!("{prefix}/")))
+        SYSTEM_PREFIXES.iter().any(|prefix| {
+            let prefix = prefix.to_lowercase();
+            candidate == prefix || candidate.starts_with(&format!("{prefix}/"))
+        })
     }
 
     /// Platform-specific permission requirements.
@@ -113,6 +134,11 @@ impl PlatformOperations for Macos {
 /// Read an environment variable as a path.
 fn env_path(variable: &str) -> Option<PathBuf> {
     env::var_os(variable).map(PathBuf::from)
+}
+
+/// Lowercase a path for case-insensitive comparison.
+fn normalize_for_compare(path: &Path) -> String {
+    path.to_string_lossy().to_lowercase()
 }
 
 /// Append a path if it is not present yet.

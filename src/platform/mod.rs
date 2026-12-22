@@ -104,6 +104,12 @@ pub trait PlatformOperations: Send + Sync {
     fn log_dirs(&self) -> Vec<PathBuf>;
     /// Handle platform-specific path normalization.
     fn normalize_path(&self, path: &Path) -> PathBuf;
+    /// Compare two paths using the platform's rules.
+    fn paths_equal(&self, a: &Path, b: &Path) -> bool;
+    /// Whether `candidate` is equal to or inside `base`.
+    ///
+    /// Used to keep cleaning inside an approved filesystem boundary.
+    fn is_within(&self, base: &Path, candidate: &Path) -> bool;
     /// Check whether a path is a system directory that must not be cleaned.
     fn is_system_dir(&self, path: &Path) -> bool;
     /// Platform-specific permission requirements.
@@ -140,6 +146,14 @@ impl PlatformOperations for UnsupportedPlatform {
 
     fn normalize_path(&self, path: &Path) -> PathBuf {
         path.to_path_buf()
+    }
+
+    fn paths_equal(&self, a: &Path, b: &Path) -> bool {
+        a == b
+    }
+
+    fn is_within(&self, _base: &Path, _candidate: &Path) -> bool {
+        false
     }
 
     fn is_system_dir(&self, _path: &Path) -> bool {
@@ -190,6 +204,25 @@ pub fn existing_cache_dirs() -> Vec<PathBuf> {
 /// Log directories for the current platform (normalized, deduplicated).
 pub fn log_dirs() -> Vec<PathBuf> {
     normalized_unique(operations().log_dirs())
+}
+
+/// Normalize a path for the current platform.
+pub fn normalize_path(path: &Path) -> PathBuf {
+    operations().normalize_path(path)
+}
+
+/// Whether two paths refer to the same location on the current platform.
+///
+/// Case-insensitive on Windows and macOS, case-sensitive on Linux.
+pub fn paths_equal(a: &Path, b: &Path) -> bool {
+    operations().paths_equal(a, b)
+}
+
+/// Whether `candidate` is equal to or inside `base` on the current platform.
+///
+/// Used to keep cleaning operations inside an approved filesystem boundary.
+pub fn is_within(base: &Path, candidate: &Path) -> bool {
+    operations().is_within(base, candidate)
 }
 
 /// Normalize paths and remove duplicates while preserving order.
@@ -362,5 +395,42 @@ mod tests {
         for directory in cache_dirs() {
             assert_eq!(directory, ops.normalize_path(&directory));
         }
+    }
+
+    #[test]
+    fn path_normalization_is_idempotent() {
+        let once = normalize_path(Path::new("./some/../path"));
+        assert_eq!(once, normalize_path(&once));
+    }
+
+    #[test]
+    fn paths_equal_ignores_trailing_separators() {
+        assert!(paths_equal(Path::new("/tmp/"), Path::new("/tmp")));
+        assert!(!paths_equal(Path::new("/tmp"), Path::new("/var")));
+    }
+
+    #[test]
+    fn containment_respects_component_boundaries() {
+        let base = Path::new("opencleaner-base");
+
+        assert!(is_within(base, base), "a path contains itself");
+        assert!(is_within(base, &base.join("child")));
+        assert!(
+            !is_within(base, Path::new("opencleaner-base-other")),
+            "sibling with a shared prefix is not contained"
+        );
+        assert!(!is_within(base, Path::new("elsewhere")));
+    }
+
+    #[test]
+    fn empty_base_contains_nothing() {
+        assert!(!is_within(Path::new(""), Path::new("anything")));
+    }
+
+    #[test]
+    fn unsupported_platform_is_conservative() {
+        let ops = Platform::Other.operations();
+        assert!(!ops.is_within(Path::new("/"), Path::new("/anything")));
+        assert!(ops.is_system_dir(Path::new("anywhere")));
     }
 }

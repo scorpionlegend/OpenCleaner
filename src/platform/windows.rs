@@ -87,6 +87,24 @@ impl PlatformOperations for Windows {
         path.components().collect()
     }
 
+    /// Compare two paths case-insensitively.
+    fn paths_equal(&self, a: &Path, b: &Path) -> bool {
+        normalize_for_compare(&self.normalize_path(a))
+            == normalize_for_compare(&self.normalize_path(b))
+    }
+
+    /// Whether `candidate` is equal to or inside `base` (case-insensitive).
+    fn is_within(&self, base: &Path, candidate: &Path) -> bool {
+        let base = normalize_for_compare(&self.normalize_path(base));
+        let base = base.trim_end_matches('\\');
+        if base.is_empty() {
+            return false;
+        }
+
+        let candidate = normalize_for_compare(&self.normalize_path(candidate));
+        candidate == base || candidate.starts_with(&format!("{base}\\"))
+    }
+
     /// Check whether a path belongs to a protected Windows system location.
     ///
     /// The comparison is case-insensitive and accepts either separator.

@@ -82,6 +82,20 @@ impl PlatformOperations for Linux {
         path.components().collect()
     }
 
+    /// Compare two paths exactly (Linux filesystems are case-sensitive).
+    fn paths_equal(&self, a: &Path, b: &Path) -> bool {
+        self.normalize_path(a) == self.normalize_path(b)
+    }
+
+    /// Whether `candidate` is equal to or inside `base`, by path components.
+    fn is_within(&self, base: &Path, candidate: &Path) -> bool {
+        let base = self.normalize_path(base);
+        if base.as_os_str().is_empty() {
+            return false;
+        }
+        self.normalize_path(candidate).starts_with(&base)
+    }
+
     /// Check whether a path belongs to a protected Linux system location.
     ///
     /// The match is boundary-aware: `/etc` is protected but `/etcetera` is not.
