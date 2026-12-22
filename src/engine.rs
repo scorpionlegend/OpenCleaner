@@ -30,8 +30,14 @@ impl Engine {
     /// Returns [`Error::Config`] if the configuration is invalid, or
     /// [`Error::Platform`] if the current platform is unsupported.
     pub fn new(config: OpenCleanerConfig) -> Result<Self, Error> {
+        let mut config = config;
         config.validate()?;
         let platform = current_platform()?;
+
+        // Populate platform directories with discovered defaults when unset.
+        if config.platform.is_empty() {
+            config.platform = crate::config::PlatformConfig::discover();
+        }
 
         Ok(Engine {
             config,
@@ -84,6 +90,87 @@ impl Engine {
     /// Get the active configuration.
     pub fn config(&self) -> &OpenCleanerConfig {
         &self.config
+    }
+
+    /// Replace the configuration after validating it.
+    ///
+    /// The engine keeps its previous configuration when validation fails.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`Error::Config`] if the new configuration is invalid.
+    pub fn set_config(&mut self, config: OpenCleanerConfig) -> Result<(), Error> {
+        config.validate()?;
+        self.config = config;
+        Ok(())
+    }
+
+    /// Modify the configuration through a closure, validating the result.
+    ///
+    /// The engine keeps its previous configuration when validation fails.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`Error::Config`] if the resulting configuration is invalid.
+    pub fn update_config(
+        &mut self,
+        update: impl FnOnce(&mut OpenCleanerConfig),
+    ) -> Result<(), Error> {
+        let mut candidate = self.config.clone();
+        update(&mut candidate);
+        candidate.validate()?;
+        self.config = candidate;
+        Ok(())
+    }
+
+    /// Merge overrides into the configuration, validating the result.
+    ///
+    /// Scalar options are taken from `overrides`; lists are combined without
+    /// duplicates. See [`OpenCleanerConfig::merge`].
+    ///
+    /// # Errors
+    ///
+    /// Returns [`Error::Config`] if the merged configuration is invalid.
+    pub fn apply_config(&mut self, overrides: OpenCleanerConfig) -> Result<(), Error> {
+        let mut candidate = self.config.clone();
+        candidate.merge(overrides);
+        candidate.validate()?;
+        self.config = candidate;
+        Ok(())
+    }
+
+    /// Add an exclusion pattern.
+    ///
+    /// Empty patterns are rejected and duplicates are ignored.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`Error::Config`] if the pattern is empty.
+    pub fn add_exclusion(&mut self, pattern: impl Into<String>) -> Result<(), Error> {
+        let pattern = pattern.into();
+        if pattern.trim().is_empty() {
+            return Err(Error::Config(
+                "exclusion patterns must not be empty".to_string(),
+            ));
+        }
+        if !self.config.cleaning.exclusions.contains(&pattern) {
+            self.config.cleaning.exclusions.push(pattern);
+        }
+        Ok(())
+    }
+
+    /// Enable or disable dry-run mode.
+    ///
+    /// Disabling dry-run allows the cleaning engine to delete approved files.
+    pub fn set_dry_run(&mut self, dry_run: bool) {
+        self.config.cleaning.dry_run = dry_run;
+    }
+
+    /// Require or waive explicit approval before deletion.
+    ///
+    /// Waiving approval weakens a core safety guarantee; prefer keeping it on.
+    pub fn set_require_approval(&mut self, require_approval: bool) {
+        self.config.cleaning.require_approval = require_approval;
     }
 
     /// Get the detected platform.
@@ -177,6 +264,13 @@ impl EngineBuilder {
         self
     }
 
+    /// Replace the platform configuration.
+    #[must_use]
+    pub fn platform_config(mut self, platform: crate::config::PlatformConfig) -> Self {
+        self.config.platform = platform;
+        self
+    }
+
     /// Build and initialize the engine.
     ///
     /// # Errors
@@ -237,5 +331,93 @@ mod tests {
 
         assert!(!engine.is_dry_run());
         assert!(engine.requires_approval());
+    }
+
+    #[test]
+    fn engine_discovers_platform_dirs_on_init() {
+        let engine = Engine::with_defaults().expect("default initialization should succeed");
+
+        #[cfg(any(target_os = "windows", target_os = "linux", target_os = "macos"))]
+        assert!(
+            !engine.config().platform.temp_dirs.is_empty(),
+            "platform temp directories should be discovered"
+        );
+        assert!(!engine.config().platform.is_empty());
+    }
+
+    #[test]
+    fn set_config_rejects_invalid_and_keeps_previous() {
+        let mut engine = Engine::with_defaults().expect("engine should initialize");
+        engine.add_exclusion("*.bak").expect("valid pattern");
+
+        let invalid = OpenCleanerConfig {
+            cleaning: CleaningConfig {
+                exclusions: vec![String::new()],
+                ..CleaningConfig::default()
+            },
+            ..OpenCleanerConfig::default()
+        };
+
+        assert!(matches!(engine.set_config(invalid), Err(Error::Config(_))));
+        assert_eq!(engine.config().cleaning.exclusions, vec!["*.bak"]);
+    }
+
+    #[test]
+    fn update_config_applies_valid_changes() {
+        let mut engine = Engine::with_defaults().expect("engine should initialize");
+
+        engine
+            .update_config(|config| config.cleaning.include_logs = false)
+            .expect("valid update");
+
+        assert!(!engine.config().cleaning.include_logs);
+    }
+
+    #[test]
+    fn add_exclusion_rejects_empty_and_dedupes() {
+        let mut engine = Engine::with_defaults().expect("engine should initialize");
+
+        assert!(engine.add_exclusion("   ").is_err());
+        engine.add_exclusion("*.bak").expect("valid pattern");
+        engine.add_exclusion("*.bak").expect("duplicate is ignored");
+
+        let count = engine
+            .config()
+            .cleaning
+            .exclusions
+            .iter()
+            .filter(|pattern| pattern.as_str() == "*.bak")
+            .count();
+        assert_eq!(count, 1);
+    }
+
+    #[test]
+    fn apply_config_merges_overrides() {
+        let mut engine = Engine::with_defaults().expect("engine should initialize");
+        engine.add_exclusion("*.bak").expect("valid pattern");
+
+        let overrides = OpenCleanerConfig {
+            cleaning: CleaningConfig {
+                dry_run: false,
+                exclusions: vec!["*.bak".to_string(), "*.old".to_string()],
+                ..CleaningConfig::default()
+            },
+            ..OpenCleanerConfig::default()
+        };
+
+        engine.apply_config(overrides).expect("valid overrides");
+
+        let exclusions = &engine.config().cleaning.exclusions;
+        assert!(exclusions.iter().any(|pattern| pattern == "*.bak"));
+        assert!(exclusions.iter().any(|pattern| pattern == "*.old"));
+        assert_eq!(
+            exclusions
+                .iter()
+                .filter(|pattern| pattern.as_str() == "*.bak")
+                .count(),
+            1,
+            "merged lists must not contain duplicates"
+        );
+        assert!(!engine.is_dry_run());
     }
 }

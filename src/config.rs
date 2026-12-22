@@ -147,6 +147,85 @@ impl OpenCleanerConfig {
         self.scanning.validate()?;
         Ok(())
     }
+
+    /// Merge `other` over this configuration.
+    ///
+    /// Scalar options are taken from `other`. Pattern and path lists are
+    /// combined, keeping existing entries and adding new ones without
+    /// duplicates.
+    pub fn merge(&mut self, other: OpenCleanerConfig) {
+        let OpenCleanerConfig {
+            cleaning,
+            scanning,
+            platform,
+        } = other;
+
+        // Cleaning: scalars from `other`, list union.
+        self.cleaning.dry_run = cleaning.dry_run;
+        self.cleaning.require_approval = cleaning.require_approval;
+        self.cleaning.max_file_size = cleaning.max_file_size;
+        self.cleaning.max_dir_size = cleaning.max_dir_size;
+        self.cleaning.include_temp = cleaning.include_temp;
+        self.cleaning.include_cache = cleaning.include_cache;
+        self.cleaning.include_logs = cleaning.include_logs;
+        self.cleaning.include_app_leftovers = cleaning.include_app_leftovers;
+        self.cleaning.generate_reports = cleaning.generate_reports;
+        extend_unique(&mut self.cleaning.exclusions, cleaning.exclusions);
+
+        // Scanning: scalars from `other`, list union.
+        self.scanning.recursive = scanning.recursive;
+        self.scanning.max_depth = scanning.max_depth;
+        self.scanning.follow_symlinks = scanning.follow_symlinks;
+        extend_unique(
+            &mut self.scanning.extension_whitelist,
+            scanning.extension_whitelist,
+        );
+        extend_unique(
+            &mut self.scanning.extension_blacklist,
+            scanning.extension_blacklist,
+        );
+        extend_unique(&mut self.scanning.exclusion_rules, scanning.exclusion_rules);
+
+        // Platform directories: union.
+        extend_unique_paths(&mut self.platform.temp_dirs, platform.temp_dirs);
+        extend_unique_paths(&mut self.platform.cache_dirs, platform.cache_dirs);
+        extend_unique_paths(&mut self.platform.log_dirs, platform.log_dirs);
+    }
+}
+
+/// Append items from `extra` that are not already present.
+fn extend_unique(target: &mut Vec<String>, extra: Vec<String>) {
+    for item in extra {
+        if !target.contains(&item) {
+            target.push(item);
+        }
+    }
+}
+
+/// Append paths from `extra` that are not already present.
+fn extend_unique_paths(target: &mut Vec<PathBuf>, extra: Vec<PathBuf>) {
+    for item in extra {
+        if !target.contains(&item) {
+            target.push(item);
+        }
+    }
+}
+
+impl PlatformConfig {
+    /// Discover the default temporary, cache and log directories for the
+    /// current platform.
+    pub fn discover() -> Self {
+        PlatformConfig {
+            temp_dirs: crate::platform::temp_dirs(),
+            cache_dirs: crate::platform::cache_dirs(),
+            log_dirs: crate::platform::log_dirs(),
+        }
+    }
+
+    /// Whether no directories are configured.
+    pub fn is_empty(&self) -> bool {
+        self.temp_dirs.is_empty() && self.cache_dirs.is_empty() && self.log_dirs.is_empty()
+    }
 }
 
 impl CleaningConfig {
@@ -173,4 +252,63 @@ fn validate_patterns(kind: &str, patterns: &[String]) -> Result<()> {
         }
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn config_with_exclusions(exclusions: Vec<&str>) -> OpenCleanerConfig {
+        OpenCleanerConfig {
+            cleaning: CleaningConfig {
+                exclusions: exclusions.into_iter().map(String::from).collect(),
+                ..CleaningConfig::default()
+            },
+            ..OpenCleanerConfig::default()
+        }
+    }
+
+    #[test]
+    fn merge_combines_patterns_without_duplicates() {
+        let mut base = config_with_exclusions(vec!["*.bak"]);
+        let overrides = config_with_exclusions(vec!["*.bak", "*.tmp"]);
+
+        base.merge(overrides);
+
+        assert_eq!(base.cleaning.exclusions, vec!["*.bak", "*.tmp"]);
+    }
+
+    #[test]
+    fn merge_takes_scalars_from_overrides() {
+        let mut base = OpenCleanerConfig::default();
+        let overrides = OpenCleanerConfig {
+            cleaning: CleaningConfig {
+                dry_run: false,
+                ..CleaningConfig::default()
+            },
+            ..OpenCleanerConfig::default()
+        };
+
+        base.merge(overrides);
+
+        assert!(!base.cleaning.dry_run);
+    }
+
+    #[test]
+    fn validate_rejects_empty_patterns() {
+        assert!(config_with_exclusions(vec![""]).validate().is_err());
+        assert!(config_with_exclusions(vec!["*.bak"]).validate().is_ok());
+    }
+
+    #[test]
+    fn platform_config_discover_finds_temp_dirs() {
+        let discovered = PlatformConfig::discover();
+
+        #[cfg(any(target_os = "windows", target_os = "linux", target_os = "macos"))]
+        assert!(
+            !discovered.temp_dirs.is_empty(),
+            "temp dirs should be discovered"
+        );
+        assert!(!discovered.is_empty());
+    }
 }

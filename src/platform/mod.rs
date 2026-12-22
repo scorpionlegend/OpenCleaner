@@ -72,3 +72,65 @@ pub use linux::*;
 pub use macos::*;
 #[cfg(target_os = "windows")]
 pub use windows::*;
+
+// Dispatch helpers for the platform's `PlatformOperations` implementation.
+
+/// Temporary directories for the current platform.
+pub fn temp_dirs() -> Vec<PathBuf> {
+    #[cfg(target_os = "windows")]
+    {
+        windows::Windows::temp_dirs()
+    }
+    #[cfg(target_os = "linux")]
+    {
+        linux::Linux::temp_dirs()
+    }
+    #[cfg(target_os = "macos")]
+    {
+        macos::Macos::temp_dirs()
+    }
+    #[cfg(not(any(target_os = "windows", target_os = "linux", target_os = "macos")))]
+    {
+        Vec::new()
+    }
+}
+
+/// Cache directories for the current platform.
+pub fn cache_dirs() -> Vec<PathBuf> {
+    #[cfg(target_os = "windows")]
+    {
+        windows::Windows::cache_dirs()
+    }
+    #[cfg(target_os = "linux")]
+    {
+        linux::Linux::cache_dirs()
+    }
+    #[cfg(target_os = "macos")]
+    {
+        macos::Macos::cache_dirs()
+    }
+    #[cfg(not(any(target_os = "windows", target_os = "linux", target_os = "macos")))]
+    {
+        Vec::new()
+    }
+}
+
+/// Log directories for the current platform.
+pub fn log_dirs() -> Vec<PathBuf> {
+    #[cfg(target_os = "windows")]
+    {
+        windows::Windows::log_dirs()
+    }
+    #[cfg(target_os = "linux")]
+    {
+        linux::Linux::log_dirs()
+    }
+    #[cfg(target_os = "macos")]
+    {
+        macos::Macos::log_dirs()
+    }
+    #[cfg(not(any(target_os = "windows", target_os = "linux", target_os = "macos")))]
+    {
+        Vec::new()
+    }
+}
