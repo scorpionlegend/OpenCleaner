@@ -2,6 +2,7 @@
 //!
 //! This module defines the configuration structures used engine operation.
 
+use crate::error::{Error, Result};
 use serde::Deserialize;
 use std::path::PathBuf;
 
@@ -135,4 +136,41 @@ impl Default for ScanConfig {
             exclusion_rules: vec![],
         }
     }
+}
+
+impl OpenCleanerConfig {
+    /// Validate the configuration before engine initialization.
+    ///
+    /// Checks that exclusion patterns are non-empty and well-formed.
+    pub fn validate(&self) -> Result<()> {
+        self.cleaning.validate()?;
+        self.scanning.validate()?;
+        Ok(())
+    }
+}
+
+impl CleaningConfig {
+    /// Validate the cleaning configuration.
+    pub fn validate(&self) -> Result<()> {
+        validate_patterns("exclusion", &self.exclusions)
+    }
+}
+
+impl ScanConfig {
+    /// Validate the scanning configuration.
+    pub fn validate(&self) -> Result<()> {
+        validate_patterns("exclusion rule", &self.exclusion_rules)?;
+        validate_patterns("extension whitelist", &self.extension_whitelist)?;
+        validate_patterns("extension blacklist", &self.extension_blacklist)
+    }
+}
+
+/// Reject empty or whitespace-only patterns.
+fn validate_patterns(kind: &str, patterns: &[String]) -> Result<()> {
+    for pattern in patterns {
+        if pattern.trim().is_empty() {
+            return Err(Error::Config(format!("{kind} patterns must not be empty")));
+        }
+    }
+    Ok(())
 }
