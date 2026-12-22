@@ -1,10 +1,15 @@
 //! Windows-specific platform functionality for `OpenCleaner`.
+//!
+//! Known folders are resolved from environment variables (`TEMP`, `TMP`,
+//! `LOCALAPPDATA`, `APPDATA`, `USERPROFILE`, `SystemRoot`, `ProgramFiles`, ...)
+//! so the implementation follows the user's actual configuration.
 
 use crate::platform::{Platform, PlatformOperations};
 use std::env;
 use std::path::{Path, PathBuf};
 
 /// Windows platform-specific operations.
+#[derive(Debug, Default, Clone, Copy)]
 pub struct Windows;
 
 impl PlatformOperations for Windows {
@@ -12,93 +17,89 @@ impl PlatformOperations for Windows {
         Platform::Windows
     }
 
-    /// Discover temporary directories relevant for junk cleaning on Windows.
+    /// Temporary directories relevant for junk cleaning on Windows.
     fn temp_dirs(&self) -> Vec<PathBuf> {
         let mut dirs = Vec::new();
 
-        // %TEMP% environment variable
-        if let Some(temp) = env::var_os("TEMP") {
-            dirs.push(PathBuf::from(temp));
+        // User-scoped variables set by Windows (%TEMP%, %TMP%).
+        for variable in ["TEMP", "TMP"] {
+            if let Some(path) = env_path(variable) {
+                push_unique(&mut dirs, path);
+            }
         }
 
-        // %TMP% environment variable
-        if let Some(tmp) = env::var_os("TMP") {
-            dirs.push(PathBuf::from(tmp));
+        if let Some(local) = env_path("LOCALAPPDATA") {
+            push_unique(&mut dirs, local.join("Temp"));
         }
 
-        // Windows-specific temp locations
-        // %USERPROFILE%\AppData\Local\Temp
-        if let Some(userprofile) = env::var_os("USERPROFILE") {
-            let profile_path = PathBuf::from(userprofile);
-            dirs.push(profile_path.join("AppData").join("Local").join("Temp"));
+        if let Some(root) = windows_system_root() {
+            push_unique(&mut dirs, root.join("Temp"));
         }
-
-        // System temp directory
-        dirs.push(PathBuf::from("C:\\Windows\\Temp"));
 
         dirs
     }
 
-    /// Discover cache directories relevant for junk cleaning on Windows.
+    /// Cache directories relevant for junk cleaning on Windows.
     fn cache_dirs(&self) -> Vec<PathBuf> {
         let mut dirs = Vec::new();
 
-        // %LOCALAPPDATA%\Temp (often used by apps for cache)
-        if let Some(localappdata) = env::var_os("LOCALAPPDATA") {
-            dirs.push(PathBuf::from(localappdata));
-        }
-
-        // User's AppData\Local\Cache
-        if let Some(userprofile) = env::var_os("USERPROFILE") {
-            let profile_path = PathBuf::from(userprofile);
-            dirs.push(profile_path.join("AppData").join("Local").join("Cache"));
+        if let Some(local) = env_path("LOCALAPPDATA") {
+            // Windows Explorer thumbnail cache.
+            push_unique(
+                &mut dirs,
+                local.join("Microsoft").join("Windows").join("Explorer"),
+            );
+            // WinINet / legacy browser cache.
+            push_unique(
+                &mut dirs,
+                local.join("Microsoft").join("Windows").join("INetCache"),
+            );
+            // Application caches live below LocalAppData.
+            push_unique(&mut dirs, local);
         }
 
         dirs
     }
 
-    /// Discover log directories relevant for junk cleaning on Windows.
+    /// Log directories relevant for junk cleaning on Windows.
     fn log_dirs(&self) -> Vec<PathBuf> {
         let mut dirs = Vec::new();
 
-        // %APPDATA%\..\Local\Microsoft\Windows\WER\ReportQueue
-        if let Some(appdata) = env::var_os("APPDATA") {
-            dirs.push(
-                PathBuf::from(appdata)
-                    .join("Microsoft")
-                    .join("Windows")
-                    .join("WER"),
-            );
+        if let Some(appdata) = env_path("APPDATA") {
+            let wer = appdata.join("Microsoft").join("Windows").join("WER");
+            push_unique(&mut dirs, wer.join("ReportArchive"));
+            push_unique(&mut dirs, wer.join("ReportQueue"));
         }
 
-        // Event logs
-        dirs.push(PathBuf::from("C:\\Windows\\System32\\winevt\\Logs"));
+        if let Some(root) = windows_system_root() {
+            push_unique(&mut dirs, root.join("Logs"));
+            push_unique(&mut dirs, root.join("System32").join("winevt").join("Logs"));
+        }
 
         dirs
     }
 
     /// Normalize a Windows path.
+    ///
+    /// Rebuilds the path from its components, which collapses redundant
+    /// separators and `.` segments.
     fn normalize_path(&self, path: &Path) -> PathBuf {
-        // Convert forward slashes to backslashes, handle long paths, etc.
-        let display = path.to_string_lossy().replace('\\', "\\\\");
-        Path::new(&display).to_path_buf()
+        path.components().collect()
     }
 
-    /// Check if a path is a system directory that should be avoided.
+    /// Check whether a path belongs to a protected Windows system location.
+    ///
+    /// The comparison is case-insensitive and accepts either separator.
     fn is_system_dir(&self, path: &Path) -> bool {
-        // Check if path starts with system directories
-        let system_prefixes = [
-            "C:\\Windows",
-            "C:\\Program Files",
-            "C:\\Program Files (x86)",
-        ];
+        let candidate = normalize_for_compare(path);
 
-        system_prefixes
-            .iter()
-            .any(|prefix| path.to_string_lossy().starts_with(prefix))
+        system_dir_prefixes().iter().any(|prefix| {
+            let prefix = prefix.trim_end_matches('\\');
+            candidate == prefix || candidate.starts_with(&format!("{prefix}\\"))
+        })
     }
 
-    /// Get platform-specific permission requirements.
+    /// Platform-specific permission requirements.
     fn permission_requirements(&self) -> Vec<&'static str> {
         vec![
             "Read permission required for file analysis",
@@ -109,17 +110,121 @@ impl PlatformOperations for Windows {
     }
 }
 
-/// Get the Windows-specific temp directory path.
+/// Prefixes of directories that must never be cleaned automatically.
+fn system_dir_prefixes() -> Vec<String> {
+    let mut prefixes = Vec::new();
+
+    let root = windows_system_root().unwrap_or_else(|| PathBuf::from(r"C:\Windows"));
+    prefixes.push(normalize_for_compare(&root));
+
+    for variable in ["ProgramFiles", "ProgramFiles(x86)", "ProgramData"] {
+        if let Some(path) = env_path(variable) {
+            prefixes.push(normalize_for_compare(&path));
+        }
+    }
+
+    prefixes
+}
+
+/// Lowercase a path and use `\` separators for comparison.
+fn normalize_for_compare(path: &Path) -> String {
+    path.to_string_lossy().to_lowercase().replace('/', "\\")
+}
+
+/// Read an environment variable as a path.
+fn env_path(variable: &str) -> Option<PathBuf> {
+    env::var_os(variable).map(PathBuf::from)
+}
+
+/// Append a path if it is not present yet.
+fn push_unique(dirs: &mut Vec<PathBuf>, path: PathBuf) {
+    if !dirs.contains(&path) {
+        dirs.push(path);
+    }
+}
+
+/// Windows system directory (`%SystemRoot%`, usually `C:\Windows`).
+pub fn windows_system_root() -> Option<PathBuf> {
+    env_path("SystemRoot").or_else(|| env_path("WINDIR"))
+}
+
+/// Windows temp directory (`%TEMP%`).
 pub fn windows_temp_dir() -> Option<PathBuf> {
-    std::env::var_os("TEMP").map(PathBuf::from)
+    env_path("TEMP")
 }
 
-/// Get the Windows app data directory.
+/// Windows roaming app data directory (`%APPDATA%`).
 pub fn windows_app_data_dir() -> Option<PathBuf> {
-    std::env::var_os("APPDATA").map(PathBuf::from)
+    env_path("APPDATA")
 }
 
-/// Get the Windows local app data directory.
+/// Windows local app data directory (`%LOCALAPPDATA%`).
 pub fn windows_local_app_data_dir() -> Option<PathBuf> {
-    std::env::var_os("LOCALAPPDATA").map(PathBuf::from)
+    env_path("LOCALAPPDATA")
+}
+
+/// Windows program data directory (`%ProgramData%`).
+pub fn windows_program_data_dir() -> Option<PathBuf> {
+    env_path("ProgramData")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn ops() -> Windows {
+        Windows
+    }
+
+    #[test]
+    fn platform_is_windows() {
+        assert_eq!(ops().platform(), Platform::Windows);
+    }
+
+    #[test]
+    fn temp_dirs_are_discovered() {
+        let dirs = ops().temp_dirs();
+        assert_ne!(dirs.len(), 0, "at least the system temp dir is known");
+    }
+
+    #[test]
+    fn known_folders_are_unique() {
+        let dirs = ops().temp_dirs();
+        let mut deduped = dirs.clone();
+        deduped.dedup();
+        assert_eq!(dirs, deduped, "no duplicate entries");
+    }
+
+    #[test]
+    fn system_directories_are_protected() {
+        let root = windows_system_root().unwrap_or_else(|| PathBuf::from(r"C:\Windows"));
+
+        assert!(ops().is_system_dir(&root));
+        assert!(ops().is_system_dir(&root.join("System32")));
+        assert!(ops().is_system_dir(&root.join("Temp")));
+        assert!(!ops().is_system_dir(Path::new("opencleaner-relative")));
+    }
+
+    #[test]
+    fn system_dir_check_is_case_insensitive_and_separator_agnostic() {
+        let root = windows_system_root().unwrap_or_else(|| PathBuf::from(r"C:\Windows"));
+        let slashed = format!("{}/system32", root.to_string_lossy().replace('\\', "/"));
+
+        assert!(ops().is_system_dir(Path::new(&slashed)));
+    }
+
+    #[test]
+    fn normalize_path_is_idempotent() {
+        let normalized = ops().normalize_path(Path::new("some/dir/./file.txt"));
+
+        assert!(!normalized.as_os_str().is_empty());
+        assert_eq!(normalized, ops().normalize_path(&normalized));
+    }
+
+    #[test]
+    fn permission_requirements_are_documented() {
+        let requirements = ops().permission_requirements();
+        assert_ne!(requirements.len(), 0);
+        assert!(requirements.iter().any(|r| r.contains("Administrator")));
+    }
 }
