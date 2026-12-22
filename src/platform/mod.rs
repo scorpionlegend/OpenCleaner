@@ -159,18 +159,44 @@ pub use macos::*;
 pub use windows::*;
 
 /// Temporary directories for the current platform.
+///
+/// Paths are normalized and free of duplicates, even when several
+/// environment variables point to the same directory.
 pub fn temp_dirs() -> Vec<PathBuf> {
-    operations().temp_dirs()
+    normalized_unique(operations().temp_dirs())
 }
 
-/// Cache directories for the current platform.
+/// Temporary directories for the current platform that exist on this machine.
+pub fn existing_temp_dirs() -> Vec<PathBuf> {
+    temp_dirs()
+        .into_iter()
+        .filter(|directory| directory.is_dir())
+        .collect()
+}
+
+/// Cache directories for the current platform (normalized, deduplicated).
 pub fn cache_dirs() -> Vec<PathBuf> {
-    operations().cache_dirs()
+    normalized_unique(operations().cache_dirs())
 }
 
-/// Log directories for the current platform.
+/// Log directories for the current platform (normalized, deduplicated).
 pub fn log_dirs() -> Vec<PathBuf> {
-    operations().log_dirs()
+    normalized_unique(operations().log_dirs())
+}
+
+/// Normalize paths and remove duplicates while preserving order.
+fn normalized_unique(paths: Vec<PathBuf>) -> Vec<PathBuf> {
+    let ops = operations();
+    let mut unique: Vec<PathBuf> = Vec::with_capacity(paths.len());
+
+    for path in paths {
+        let normalized = ops.normalize_path(&path);
+        if !unique.contains(&normalized) {
+            unique.push(normalized);
+        }
+    }
+
+    unique
 }
 
 #[cfg(test)]
@@ -260,5 +286,50 @@ mod tests {
     fn os_and_architecture_are_reported() {
         assert_ne!(os().len(), 0);
         assert_ne!(architecture().len(), 0);
+    }
+
+    #[test]
+    fn temp_dirs_are_normalized_and_unique() {
+        let dirs = temp_dirs();
+        let ops = operations();
+
+        let mut deduped = dirs.clone();
+        deduped.dedup();
+        assert_eq!(dirs, deduped, "no duplicate temp directories");
+
+        for directory in &dirs {
+            assert_eq!(*directory, ops.normalize_path(directory));
+        }
+    }
+
+    #[test]
+    fn existing_temp_dirs_are_real_directories() {
+        let existing = existing_temp_dirs();
+
+        for directory in &existing {
+            assert!(directory.is_dir(), "{} must exist", directory.display());
+        }
+        assert_ne!(
+            existing.len(),
+            0,
+            "the host always has at least one existing temp directory"
+        );
+    }
+
+    #[test]
+    fn existing_temp_dirs_are_a_subset_of_discovered() {
+        let discovered = temp_dirs();
+        for directory in existing_temp_dirs() {
+            assert!(discovered.contains(&directory));
+        }
+    }
+
+    #[test]
+    fn cache_and_log_dirs_are_unique() {
+        for dirs in [cache_dirs(), log_dirs()] {
+            let mut deduped = dirs.clone();
+            deduped.dedup();
+            assert_eq!(dirs, deduped);
+        }
     }
 }
