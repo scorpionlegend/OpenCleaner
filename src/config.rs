@@ -61,9 +61,21 @@ pub struct ScanConfig {
     /// File extension blacklist (extensions to always skip)
     #[serde(default)]
     pub extension_blacklist: Vec<String>,
-    /// Maximum scan depth (0 = unlimited)
+    /// Maximum levels below the scan root (`usize::MAX` = unlimited).
+    ///
+    /// A value of `0` inspects only the root itself, `1` adds its direct
+    /// children, and so on.
     #[serde(default = "default_usize")]
     pub max_depth: usize,
+    /// Maximum file size to consider, in bytes (0 = no limit)
+    #[serde(default)]
+    pub max_file_size: u64,
+    /// Maximum number of entries to visit (0 = no limit)
+    #[serde(default)]
+    pub max_entries: u64,
+    /// Whether hidden entries (names starting with `.`) are scanned
+    #[serde(default = "default_true")]
+    pub include_hidden: bool,
     /// Whether to follow symbolic links
     #[serde(default = "default_false")]
     pub follow_symlinks: bool,
@@ -132,9 +144,63 @@ impl Default for ScanConfig {
             extension_whitelist: vec![],
             extension_blacklist: vec![],
             max_depth: usize::MAX,
+            max_file_size: 0,
+            max_entries: 0,
+            include_hidden: true,
             follow_symlinks: false,
             exclusion_rules: vec![],
         }
+    }
+}
+
+impl ScanConfig {
+    /// Safe default configuration.
+    pub fn safe() -> Self {
+        ScanConfig::default()
+    }
+
+    /// Non-recursive configuration that only inspects the root's children.
+    pub fn shallow() -> Self {
+        ScanConfig {
+            recursive: false,
+            max_depth: 1,
+            ..ScanConfig::default()
+        }
+    }
+
+    /// Set the maximum depth.
+    #[must_use]
+    pub fn with_max_depth(mut self, max_depth: usize) -> Self {
+        self.max_depth = max_depth;
+        self
+    }
+
+    /// Set the maximum number of visited entries (0 = no limit).
+    #[must_use]
+    pub fn with_max_entries(mut self, max_entries: u64) -> Self {
+        self.max_entries = max_entries;
+        self
+    }
+
+    /// Set the maximum file size in bytes (0 = no limit).
+    #[must_use]
+    pub fn with_max_file_size(mut self, max_file_size: u64) -> Self {
+        self.max_file_size = max_file_size;
+        self
+    }
+
+    /// Enable or disable following symbolic links.
+    #[must_use]
+    pub fn with_follow_symlinks(mut self, follow_symlinks: bool) -> Self {
+        self.follow_symlinks = follow_symlinks;
+        self
+    }
+
+    /// Add exclusion rules.
+    #[must_use]
+    pub fn with_exclusion_rules(mut self, rules: impl IntoIterator<Item = String>) -> Self {
+        self.exclusion_rules.extend(rules);
+        self
     }
 }
 
@@ -255,11 +321,36 @@ impl CleaningConfig {
 
 impl ScanConfig {
     /// Validate the scanning configuration.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`Error::Config`] for empty patterns, or when an extension is
+    /// both whitelisted and blacklisted (an ambiguous configuration).
     pub fn validate(&self) -> Result<()> {
         validate_patterns("exclusion rule", &self.exclusion_rules)?;
         validate_patterns("extension whitelist", &self.extension_whitelist)?;
-        validate_patterns("extension blacklist", &self.extension_blacklist)
+        validate_patterns("extension blacklist", &self.extension_blacklist)?;
+
+        for allowed in &self.extension_whitelist {
+            let allowed = normalize_extension(allowed);
+            if self
+                .extension_blacklist
+                .iter()
+                .any(|blocked| normalize_extension(blocked) == allowed)
+            {
+                return Err(Error::Config(format!(
+                    "extension `{allowed}` is both whitelisted and blacklisted"
+                )));
+            }
+        }
+
+        Ok(())
     }
+}
+
+/// Extension without a leading dot, lowercased.
+fn normalize_extension(extension: &str) -> String {
+    extension.trim_start_matches('.').to_lowercase()
 }
 
 /// Reject empty or whitespace-only patterns.
@@ -316,6 +407,56 @@ mod tests {
     fn validate_rejects_empty_patterns() {
         assert!(config_with_exclusions(vec![""]).validate().is_err());
         assert!(config_with_exclusions(vec!["*.bak"]).validate().is_ok());
+    }
+
+    #[test]
+    fn shallow_preset_is_non_recursive() {
+        let config = ScanConfig::shallow();
+
+        assert!(!config.recursive);
+        assert_eq!(config.max_depth, 1);
+        assert_eq!(config.max_file_size, 0);
+        assert!(config.include_hidden);
+    }
+
+    #[test]
+    fn scan_config_setters_chain() {
+        let config = ScanConfig::safe()
+            .with_max_depth(3)
+            .with_max_entries(100)
+            .with_max_file_size(1024)
+            .with_follow_symlinks(true)
+            .with_exclusion_rules(vec!["target".to_string()]);
+
+        assert_eq!(config.max_depth, 3);
+        assert_eq!(config.max_entries, 100);
+        assert_eq!(config.max_file_size, 1024);
+        assert!(config.follow_symlinks);
+        assert_eq!(config.exclusion_rules, vec!["target"]);
+        assert!(config.validate().is_ok());
+    }
+
+    #[test]
+    fn validate_rejects_ambiguous_extension_lists() {
+        let config = ScanConfig {
+            extension_whitelist: vec![".TMP".to_string()],
+            extension_blacklist: vec!["tmp".to_string()],
+            ..ScanConfig::default()
+        };
+
+        let error = config.validate().expect_err("ambiguous lists must fail");
+        assert!(matches!(error, Error::Config(message) if message.contains("tmp")));
+    }
+
+    #[test]
+    fn validate_accepts_disjoint_extension_lists() {
+        let config = ScanConfig {
+            extension_whitelist: vec!["log".to_string()],
+            extension_blacklist: vec!["tmp".to_string()],
+            ..ScanConfig::default()
+        };
+
+        assert!(config.validate().is_ok());
     }
 
     #[test]

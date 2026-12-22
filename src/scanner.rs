@@ -92,6 +92,11 @@ impl Scanner {
             vec![(root.to_path_buf(), 0, Some(root_metadata.file_type()))];
 
         while let Some((path, depth, file_type)) = stack.pop() {
+            // Entry budget.
+            if self.config.max_entries > 0 && result.scanned_entries() >= self.config.max_entries {
+                break;
+            }
+
             // Safety: never enter protected system directories.
             if crate::platform::operations().is_system_dir(&path) {
                 continue;
@@ -166,6 +171,11 @@ impl Scanner {
                     for entry in entries {
                         match entry {
                             Ok(entry) => {
+                                if !self.config.include_hidden
+                                    && entry.file_name().to_string_lossy().starts_with('.')
+                                {
+                                    continue;
+                                }
                                 // `file_type` is free on most platforms.
                                 children.push((entry.path(), entry.file_type().ok()));
                             }
@@ -191,6 +201,11 @@ impl Scanner {
 
         // Never cross filesystem boundaries for links.
         if metadata.is_symlink && !self.config.follow_symlinks {
+            return;
+        }
+
+        // Size limit.
+        if self.config.max_file_size > 0 && metadata.size > self.config.max_file_size {
             return;
         }
 
@@ -516,5 +531,76 @@ mod tests {
 
         assert_eq!(scanner.config(), &config);
         assert_eq!(scanner.detector().rules().rules().len(), 0);
+    }
+
+    #[test]
+    fn hidden_entries_can_be_skipped() {
+        let base = workspace("hidden");
+        write(&base.join(".hidden").join("inside.tmp"), b"x");
+        write(&base.join("visible").join("inside.tmp"), b"x");
+
+        let all = scanner(ScanConfig::default()).scan(&base).expect("scan");
+        assert!(
+            all.items()
+                .iter()
+                .any(|item| item.path().to_string_lossy().contains(".hidden"))
+        );
+
+        let config = ScanConfig {
+            include_hidden: false,
+            ..ScanConfig::default()
+        };
+        let visible_only = scanner(config).scan(&base).expect("scan");
+        assert!(
+            !visible_only
+                .items()
+                .iter()
+                .any(|item| item.path().to_string_lossy().contains(".hidden"))
+        );
+        assert!(
+            visible_only
+                .items()
+                .iter()
+                .any(|item| item.path().to_string_lossy().contains("visible"))
+        );
+
+        fs::remove_dir_all(&base).expect("cleanup");
+    }
+
+    #[test]
+    fn max_entries_limits_the_scan() {
+        let base = workspace("entries");
+        for index in 0..10 {
+            write(&base.join(format!("file-{index}.tmp")), b"x");
+        }
+
+        let config = ScanConfig {
+            max_entries: 3,
+            ..ScanConfig::default()
+        };
+        let scanned = scanner(config).scan(&base).expect("scan");
+
+        assert!(scanned.scanned_entries() <= 3);
+        assert!(scanned.junk_count() <= 3);
+
+        fs::remove_dir_all(&base).expect("cleanup");
+    }
+
+    #[test]
+    fn max_file_size_skips_large_files() {
+        let base = workspace("sizes");
+        write(&base.join("small.tmp"), b"1234");
+        write(&base.join("large.tmp"), &[0u8; 64]);
+
+        let config = ScanConfig {
+            max_file_size: 16,
+            ..ScanConfig::default()
+        };
+        let scanned = scanner(config).scan(&base).expect("scan");
+
+        assert!(contains(&scanned, "small.tmp"));
+        assert!(!contains(&scanned, "large.tmp"));
+
+        fs::remove_dir_all(&base).expect("cleanup");
     }
 }
