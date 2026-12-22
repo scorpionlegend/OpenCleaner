@@ -1,12 +1,14 @@
 //! Engine core functionality for `OpenCleaner`.
 
 use crate::config::{CleaningConfig, OpenCleanerConfig, ScanConfig};
+use crate::detection::Detector;
 use crate::diagnostics::{Diagnostics, Level};
 use crate::error::Error;
 use crate::model::{CleaningReport, ScanResult};
 use crate::platform::{Platform, current_platform, platform_name};
 use crate::plugins::PluginRegistry;
 use crate::rules::RuleSet;
+use crate::scanner::Scanner;
 use std::path::Path;
 
 /// The main `OpenCleaner` engine.
@@ -18,7 +20,7 @@ use std::path::Path;
 pub struct Engine {
     config: OpenCleanerConfig,
     platform: Platform,
-    rules: RuleSet,
+    detector: Detector,
     plugins: PluginRegistry,
     diagnostics: Diagnostics,
 }
@@ -99,7 +101,7 @@ impl Engine {
         Ok(Engine {
             config,
             platform,
-            rules: RuleSet::default(),
+            detector: Detector::new(RuleSet::default()),
             plugins: PluginRegistry::default(),
             diagnostics,
         })
@@ -119,23 +121,39 @@ impl Engine {
         EngineBuilder::new()
     }
 
-    /// Scan a directory for potential junk.
+    /// Scan a directory tree for potential junk.
     ///
-    /// This is a stub implementation. Full scanning functionality
-    /// will be implemented in Phase 5 - Scanning Engine.
+    /// Uses the engine's detector and scanning configuration. Exclusion
+    /// patterns from the cleaning configuration are honored as well.
     ///
     /// # Errors
     ///
-    /// Currently never fails; will report I/O errors once implemented.
-    pub fn scan_dir(&self, _path: impl AsRef<Path>) -> Result<ScanResult, Error> {
-        // Stub: scan implementation will be added in Phase 5
+    /// Returns an error only when the root path cannot be read. Errors below
+    /// the root are collected in the returned [`ScanResult`].
+    pub fn scan_dir(&self, path: impl AsRef<Path>) -> Result<ScanResult, Error> {
         crate::diag!(
             self.diagnostics,
             Level::Debug,
             "engine",
-            "scan requested (not implemented yet)"
+            "scanning {}",
+            path.as_ref().display()
         );
-        Ok(ScanResult::new())
+
+        let scanner = Scanner::new(self.detector.clone(), self.config.scanning.clone())
+            .with_exclusions(self.config.cleaning.exclusions.iter().cloned());
+        let result = scanner.scan(path)?;
+
+        crate::diag!(
+            self.diagnostics,
+            Level::Info,
+            "engine",
+            "scan finished: {} junk items, {} entries, {} errors",
+            result.junk_count(),
+            result.scanned_entries(),
+            result.errors().len()
+        );
+
+        Ok(result)
     }
 
     /// Perform approved cleaning operations.
@@ -313,12 +331,12 @@ impl Engine {
 
     /// Get the active junk detection rule set.
     pub fn rules(&self) -> &RuleSet {
-        &self.rules
+        self.detector.rules()
     }
 
     /// Get a mutable reference to the rule set (for registering custom rules).
     pub fn rules_mut(&mut self) -> &mut RuleSet {
-        &mut self.rules
+        self.detector.rules_mut()
     }
 
     /// Get the plugin registry.
@@ -627,17 +645,28 @@ mod tests {
     }
 
     #[test]
-    fn scan_and_clean_stubs_return_shared_results() {
-        let engine = Engine::with_defaults().expect("engine initializes");
+    fn scan_finds_junk_in_a_directory_tree() {
+        let base = std::env::temp_dir().join(format!("opencleaner-engine-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        std::fs::create_dir_all(base.join("nested")).expect("create dirs");
+        std::fs::write(base.join("nested").join("session.tmp"), b"x").expect("write");
+        std::fs::write(base.join("readme.txt"), b"x").expect("write");
 
-        let scan = engine.scan_dir(".").expect("stub scan never fails");
-        assert!(scan.is_empty());
-        assert_eq!(scan.junk_count(), 0);
-        assert_eq!(scan.total_size(), 0);
+        let engine = Engine::with_defaults().expect("engine initializes");
+        let scan = engine.scan_dir(&base).expect("scan succeeds");
+
+        assert!(
+            scan.items()
+                .iter()
+                .any(|item| item.path().ends_with("session.tmp"))
+        );
+        assert!(scan.scanned_entries() >= 4);
 
         let report = engine.clean_approved().expect("stub cleaning never fails");
         assert!(report.is_dry_run(), "report must reflect dry-run default");
         assert_eq!(report.items_removed(), 0);
         assert_eq!(report.space_freed(), 0);
+
+        std::fs::remove_dir_all(&base).expect("cleanup");
     }
 }

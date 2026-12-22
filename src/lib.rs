@@ -58,7 +58,8 @@
 //! ├── model        shared data structures (junk items, scan and clean results)
 //! ├── platform     OS abstraction: windows, linux, macos
 //! ├── plugins      native plugin API, loader and registry
-//! └── rules        junk detection rules and file metadata
+//! ├── rules        junk detection rules and file metadata
+//! └── scanner      recursive filesystem scanning
 //! ```
 //!
 //! # Stability
@@ -104,6 +105,7 @@ pub mod model;
 pub mod platform;
 pub mod plugins;
 pub mod rules;
+pub mod scanner;
 
 pub use config::*;
 pub use detection::*;
@@ -112,6 +114,7 @@ pub use error::{Error, IoResultExt, Result};
 pub use model::*;
 pub use platform::*;
 pub use rules::*;
+pub use scanner::*;
 
 /// Commonly used types for convenient importing.
 ///

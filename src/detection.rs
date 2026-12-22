@@ -92,6 +92,11 @@ impl Detector {
         &self.rules
     }
 
+    /// Mutable access to the detector's rule set.
+    pub fn rules_mut(&mut self) -> &mut RuleSet {
+        &mut self.rules
+    }
+
     /// Add a rule.
     pub fn add_rule(&mut self, rule: crate::rules::JunkRule) {
         self.rules.add_rule(rule);
