@@ -322,6 +322,8 @@ pub struct MetadataAnalysis {
     pub extension_class: Option<ExtensionClass>,
     /// Classification of the directory name, when the entry is a directory.
     pub directory_class: Option<DirectoryClass>,
+    /// Whether the entry looks like a temporary file.
+    pub temporary: bool,
 }
 
 /// Classification of a file extension.
@@ -503,6 +505,78 @@ fn directory_name(path: &std::path::Path) -> Option<String> {
         .map(|name| name.to_string_lossy().to_lowercase())
 }
 
+/// Evidence that a path is a temporary file.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TemporaryInfo {
+    /// Combined confidence from all evidence.
+    pub confidence: DetectionConfidence,
+    /// Reasons supporting the classification.
+    pub reasons: Vec<String>,
+}
+
+impl TemporaryInfo {
+    /// Whether any evidence was found.
+    pub fn is_temporary(&self) -> bool {
+        !self.reasons.is_empty()
+    }
+}
+
+/// Identify a path as a temporary file.
+///
+/// Combines extension, file-name and directory evidence. Returns `None` when
+/// there is no evidence. A positive result is a hint for the cleaning API,
+/// never a deletion instruction.
+pub fn identify_temporary(path: &std::path::Path) -> Option<TemporaryInfo> {
+    let mut reasons = Vec::new();
+    let mut confidence = DetectionConfidence::Low;
+
+    if let Some(info) = analyze_extension(path) {
+        if info.class == ExtensionClass::Temporary {
+            reasons.push(format!("temporary extension `.{}`", info.extension));
+            confidence = confidence.max(DetectionConfidence::High);
+        }
+    }
+
+    if let Some(name) = path.file_name().map(|name| name.to_string_lossy()) {
+        if let Some(reason) = temporary_name_reason(&name) {
+            reasons.push(reason.to_string());
+            confidence = confidence.max(DetectionConfidence::Medium);
+        }
+    }
+
+    let parent = path.parent().unwrap_or(path);
+    if DirectoryClass::classify(parent) == DirectoryClass::Temporary {
+        reasons.push("inside a temporary directory".to_string());
+        confidence = confidence.max(DetectionConfidence::Medium);
+    }
+
+    if reasons.is_empty() {
+        None
+    } else {
+        Some(TemporaryInfo {
+            confidence,
+            reasons,
+        })
+    }
+}
+
+/// Name-based temporary file patterns.
+fn temporary_name_reason(name: &str) -> Option<&'static str> {
+    let name = name.to_lowercase();
+
+    if name.starts_with(".#") {
+        return Some("editor lock file (dot-hash prefix)");
+    }
+    if name.starts_with(".~lock.") {
+        return Some("office lock file (`.~lock.` prefix)");
+    }
+    if name.starts_with('~') || name.ends_with('~') {
+        return Some("editor backup file (`~` marker)");
+    }
+
+    None
+}
+
 /// Usage/access information for a file.
 #[derive(Debug, Clone, Default)]
 pub struct UsageInfo {
@@ -574,6 +648,13 @@ impl FileMetadata {
         self.size > threshold
     }
 
+    /// Evidence that this entry is a temporary file, if any.
+    ///
+    /// The result is a hint for the cleaning API; nothing is deleted.
+    pub fn identify_temporary(&self) -> Option<TemporaryInfo> {
+        identify_temporary(&self.path)
+    }
+
     /// Derive the analysis facts used by detection.
     pub fn analyze(&self) -> MetadataAnalysis {
         MetadataAnalysis {
@@ -585,6 +666,7 @@ impl FileMetadata {
             extension: self.extension(),
             extension_class: analyze_extension(&self.path).map(|info| info.class),
             directory_class: self.is_dir.then(|| DirectoryClass::classify(&self.path)),
+            temporary: identify_temporary(&self.path).is_some(),
         }
     }
 }
@@ -966,6 +1048,76 @@ mod tests {
 
         assert!(analysis.directory);
         assert_eq!(analysis.directory_class, Some(DirectoryClass::Temporary));
+
+        std::fs::remove_dir_all(&base).expect("cleanup");
+    }
+
+    #[test]
+    fn temporary_extension_identifies_temporary_files() {
+        let info = identify_temporary(Path::new("/home/u/notes.tmp")).expect("identified");
+
+        assert!(info.is_temporary());
+        assert_eq!(info.confidence, DetectionConfidence::High);
+        assert!(info.reasons.iter().any(|r| r.contains("tmp")));
+    }
+
+    #[test]
+    fn temporary_name_markers_are_identified() {
+        for name in ["~draft.md", "draft.md~", ".#lock", ".~lock.doc#"] {
+            let info = identify_temporary(Path::new(name))
+                .unwrap_or_else(|| panic!("{name} should be identified"));
+            assert_eq!(info.confidence, DetectionConfidence::Medium);
+        }
+    }
+
+    #[test]
+    fn files_inside_temp_directories_are_identified() {
+        let info = identify_temporary(Path::new("/tmp/data.bin")).expect("identified");
+
+        assert_eq!(info.confidence, DetectionConfidence::Medium);
+        assert!(
+            info.reasons
+                .iter()
+                .any(|r| r.contains("temporary directory"))
+        );
+    }
+
+    #[test]
+    fn combined_evidence_raises_confidence() {
+        let info = identify_temporary(Path::new("/tmp/session.tmp")).expect("identified");
+
+        assert_eq!(info.confidence, DetectionConfidence::High);
+        assert!(
+            info.reasons.len() >= 2,
+            "extension and directory both apply: {:?}",
+            info.reasons
+        );
+    }
+
+    #[test]
+    fn ordinary_files_are_not_temporary() {
+        assert!(identify_temporary(Path::new("/home/u/projects/main.rs")).is_none());
+        assert!(identify_temporary(Path::new("/home/u/photo.jpg")).is_none());
+    }
+
+    #[test]
+    fn real_files_are_identified_through_metadata() {
+        let base = temp_file("tmpdir");
+        let projects = base.join("projects");
+        std::fs::create_dir_all(&projects).expect("create dir");
+
+        let temp_path = base.join("session.tmp");
+        std::fs::write(&temp_path, b"x").expect("write tmp");
+        let ordinary_path = projects.join("notes.txt");
+        std::fs::write(&ordinary_path, b"x").expect("write ordinary");
+
+        let temp_metadata = FileMetadata::from_path(&temp_path).expect("metadata");
+        assert!(temp_metadata.identify_temporary().is_some());
+        assert!(temp_metadata.analyze().temporary);
+
+        let ordinary_metadata = FileMetadata::from_path(&ordinary_path).expect("metadata");
+        assert!(ordinary_metadata.identify_temporary().is_none());
+        assert!(!ordinary_metadata.analyze().temporary);
 
         std::fs::remove_dir_all(&base).expect("cleanup");
     }
