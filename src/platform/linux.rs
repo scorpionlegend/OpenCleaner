@@ -1,6 +1,6 @@
 //! Linux-specific platform functionality for `OpenCleaner`.
 
-use crate::platform::PlatformOperations;
+use crate::platform::{Platform, PlatformOperations};
 use std::env;
 use std::path::{Path, PathBuf};
 
@@ -8,8 +8,12 @@ use std::path::{Path, PathBuf};
 pub struct Linux;
 
 impl PlatformOperations for Linux {
+    fn platform(&self) -> Platform {
+        Platform::Linux
+    }
+
     /// Discover temporary directories relevant for junk cleaning on Linux.
-    fn temp_dirs() -> Vec<PathBuf> {
+    fn temp_dirs(&self) -> Vec<PathBuf> {
         let mut dirs = Vec::new();
 
         // $TMPDIR environment variable
@@ -37,7 +41,7 @@ impl PlatformOperations for Linux {
     }
 
     /// Discover cache directories relevant for junk cleaning on Linux.
-    fn cache_dirs() -> Vec<PathBuf> {
+    fn cache_dirs(&self) -> Vec<PathBuf> {
         let mut dirs = Vec::new();
 
         // $XDG_CACHE_HOME if set, otherwise ~/.cache
@@ -52,7 +56,7 @@ impl PlatformOperations for Linux {
     }
 
     /// Discover log directories relevant for junk cleaning on Linux.
-    fn log_dirs() -> Vec<PathBuf> {
+    fn log_dirs(&self) -> Vec<PathBuf> {
         vec![
             // System log directories
             PathBuf::from("/var/log"),
@@ -62,13 +66,13 @@ impl PlatformOperations for Linux {
     }
 
     /// Normalize a Linux path.
-    fn normalize_path(path: &Path) -> PathBuf {
+    fn normalize_path(&self, path: &Path) -> PathBuf {
         // Linux paths are already normalized
         path.to_path_buf()
     }
 
     /// Check if a path is a system directory that should be avoided.
-    fn is_system_dir(path: &Path) -> bool {
+    fn is_system_dir(&self, path: &Path) -> bool {
         let system_prefixes = ["/bin", "/sbin", "/usr", "/etc", "/var", "/proc", "/sys"];
 
         system_prefixes
@@ -77,7 +81,7 @@ impl PlatformOperations for Linux {
     }
 
     /// Get platform-specific permission requirements.
-    fn permission_requirements() -> Vec<&'static str> {
+    fn permission_requirements(&self) -> Vec<&'static str> {
         vec![
             "Read permission required for file analysis",
             "Write permission required for file deletion",

@@ -1,6 +1,6 @@
 //! Windows-specific platform functionality for `OpenCleaner`.
 
-use crate::platform::PlatformOperations;
+use crate::platform::{Platform, PlatformOperations};
 use std::env;
 use std::path::{Path, PathBuf};
 
@@ -8,8 +8,12 @@ use std::path::{Path, PathBuf};
 pub struct Windows;
 
 impl PlatformOperations for Windows {
+    fn platform(&self) -> Platform {
+        Platform::Windows
+    }
+
     /// Discover temporary directories relevant for junk cleaning on Windows.
-    fn temp_dirs() -> Vec<PathBuf> {
+    fn temp_dirs(&self) -> Vec<PathBuf> {
         let mut dirs = Vec::new();
 
         // %TEMP% environment variable
@@ -36,7 +40,7 @@ impl PlatformOperations for Windows {
     }
 
     /// Discover cache directories relevant for junk cleaning on Windows.
-    fn cache_dirs() -> Vec<PathBuf> {
+    fn cache_dirs(&self) -> Vec<PathBuf> {
         let mut dirs = Vec::new();
 
         // %LOCALAPPDATA%\Temp (often used by apps for cache)
@@ -54,7 +58,7 @@ impl PlatformOperations for Windows {
     }
 
     /// Discover log directories relevant for junk cleaning on Windows.
-    fn log_dirs() -> Vec<PathBuf> {
+    fn log_dirs(&self) -> Vec<PathBuf> {
         let mut dirs = Vec::new();
 
         // %APPDATA%\..\Local\Microsoft\Windows\WER\ReportQueue
@@ -74,14 +78,14 @@ impl PlatformOperations for Windows {
     }
 
     /// Normalize a Windows path.
-    fn normalize_path(path: &Path) -> PathBuf {
+    fn normalize_path(&self, path: &Path) -> PathBuf {
         // Convert forward slashes to backslashes, handle long paths, etc.
         let display = path.to_string_lossy().replace('\\', "\\\\");
         Path::new(&display).to_path_buf()
     }
 
     /// Check if a path is a system directory that should be avoided.
-    fn is_system_dir(path: &Path) -> bool {
+    fn is_system_dir(&self, path: &Path) -> bool {
         // Check if path starts with system directories
         let system_prefixes = [
             "C:\\Windows",
@@ -95,7 +99,7 @@ impl PlatformOperations for Windows {
     }
 
     /// Get platform-specific permission requirements.
-    fn permission_requirements() -> Vec<&'static str> {
+    fn permission_requirements(&self) -> Vec<&'static str> {
         vec![
             "Read permission required for file analysis",
             "Write permission required for file deletion",

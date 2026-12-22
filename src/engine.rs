@@ -289,6 +289,18 @@ impl Engine {
         platform_name()
     }
 
+    /// Permission requirements reported by the platform implementation.
+    pub fn permission_requirements(&self) -> Vec<&'static str> {
+        crate::platform::operations().permission_requirements()
+    }
+
+    /// Whether `path` is a protected system directory on this platform.
+    ///
+    /// Cleaning APIs must refuse to operate on such paths.
+    pub fn is_system_dir(&self, path: impl AsRef<Path>) -> bool {
+        crate::platform::operations().is_system_dir(path.as_ref())
+    }
+
     /// Get the active junk detection rule set.
     pub fn rules(&self) -> &RuleSet {
         &self.rules
@@ -593,6 +605,15 @@ mod tests {
     fn default_engine_has_no_output() {
         let engine = Engine::with_defaults().expect("engine initializes");
         assert!(!engine.diagnostics().enabled(Level::Error));
+    }
+
+    #[test]
+    fn engine_exposes_platform_capabilities() {
+        let engine = Engine::with_defaults().expect("engine initializes");
+
+        let requirements = engine.permission_requirements();
+        assert_ne!(requirements.len(), 0);
+        assert!(!engine.is_system_dir("opencleaner-test-relative-path"));
     }
 
     #[test]

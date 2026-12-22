@@ -1,6 +1,6 @@
 //! macOS-specific platform functionality for `OpenCleaner`.
 
-use crate::platform::PlatformOperations;
+use crate::platform::{Platform, PlatformOperations};
 use std::env;
 use std::path::{Path, PathBuf};
 
@@ -8,8 +8,12 @@ use std::path::{Path, PathBuf};
 pub struct Macos;
 
 impl PlatformOperations for Macos {
+    fn platform(&self) -> Platform {
+        Platform::Macos
+    }
+
     /// Discover temporary directories relevant for junk cleaning on macOS.
-    fn temp_dirs() -> Vec<PathBuf> {
+    fn temp_dirs(&self) -> Vec<PathBuf> {
         let mut dirs = Vec::new();
 
         // $TMPDIR environment variable
@@ -32,7 +36,7 @@ impl PlatformOperations for Macos {
     }
 
     /// Discover cache directories relevant for junk cleaning on macOS.
-    fn cache_dirs() -> Vec<PathBuf> {
+    fn cache_dirs(&self) -> Vec<PathBuf> {
         let mut dirs = Vec::new();
 
         // $XDG_CACHE_HOME if set, otherwise ~/Library/Caches
@@ -49,7 +53,7 @@ impl PlatformOperations for Macos {
     }
 
     /// Discover log directories relevant for junk cleaning on macOS.
-    fn log_dirs() -> Vec<PathBuf> {
+    fn log_dirs(&self) -> Vec<PathBuf> {
         let mut dirs = Vec::new();
 
         // ~/Library/Logs
@@ -67,13 +71,13 @@ impl PlatformOperations for Macos {
     }
 
     /// Normalize a macOS path.
-    fn normalize_path(path: &Path) -> PathBuf {
+    fn normalize_path(&self, path: &Path) -> PathBuf {
         // macOS paths are already normalized
         path.to_path_buf()
     }
 
     /// Check if a path is a system directory that should be avoided.
-    fn is_system_dir(path: &Path) -> bool {
+    fn is_system_dir(&self, path: &Path) -> bool {
         let system_prefixes = ["/System", "/Library", "/usr", "/bin", "/sbin"];
 
         system_prefixes
@@ -82,7 +86,7 @@ impl PlatformOperations for Macos {
     }
 
     /// Get platform-specific permission requirements.
-    fn permission_requirements() -> Vec<&'static str> {
+    fn permission_requirements(&self) -> Vec<&'static str> {
         vec![
             "Read permission required for file analysis",
             "Write permission required for file deletion",
