@@ -1,7 +1,11 @@
-//! Plugin API types and traits for OpenCleaner.
+//! Plugin API types and traits.
+//!
+//! The API surface is versioned through [`PluginApiVersion`]; plugins are
+//! accepted only when their major version matches the host's.
 
-use crate::error::Error;
-use std::path::PathBuf;
+use super::PluginMetadata;
+use crate::error::Result;
+use std::path::{Path, PathBuf};
 
 /// Version of the plugin API.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -16,13 +20,20 @@ impl PluginApiVersion {
     /// Current stable API version.
     pub const CURRENT: PluginApiVersion = PluginApiVersion { major: 1, minor: 0 };
 
-    /// Check if this version is compatible with the current API.
+    /// Check compatibility: versions are compatible when the major versions
+    /// match. Minor versions are backward compatible.
     pub fn is_compatible(&self, other: PluginApiVersion) -> bool {
-        self.major == other.major // Same major version = compatible
+        self.major == other.major
     }
 }
 
-/// Trait for plugin factories - allows creating plugin instances.
+impl Default for PluginApiVersion {
+    fn default() -> Self {
+        PluginApiVersion::CURRENT
+    }
+}
+
+/// Trait for plugin factories, which create plugin instances.
 pub trait PluginFactory: Send + Sync {
     /// Create a new plugin instance.
     fn create(&self) -> Result<Box<dyn crate::plugins::NativePlugin>>;
@@ -30,9 +41,10 @@ pub trait PluginFactory: Send + Sync {
     /// Get the plugin's metadata.
     fn metadata(&self) -> &PluginMetadata;
 
-    /// Check if the plugin is compatible with the current API version.
+    /// Check whether the plugin is compatible with the given API version.
     fn is_compatible(&self, api_version: PluginApiVersion) -> bool {
-        self.metadata().api_version == api_version
+        // `PluginMetadata::api_version` holds the plugin's major API version.
+        self.metadata().api_version == api_version.major
     }
 }
 
@@ -67,30 +79,35 @@ pub struct PluginInitResult {
 /// Trait for plugin discovery strategies.
 pub trait PluginDiscovery: Send + Sync {
     /// Discover plugins in a directory.
-    fn discover(directory: &PathBuf) -> Result<Vec<PluginApiInfo>>;
-    /// Check if a specific plugin file is valid.
-    fn is_valid_plugin_file(path: &PathBuf) -> bool;
-    /// Get the standard plugin directory for the platform.
+    fn discover(directory: &Path) -> Result<Vec<PluginApiInfo>>;
+    /// Check whether a file is a valid plugin library.
+    fn is_valid_plugin_file(path: &Path) -> bool;
+    /// The standard plugin directory for the platform.
     fn standard_plugin_dir() -> PathBuf;
 }
 
-impl PluginDiscovery for () {
-    fn discover(_directory: &PathBuf) -> Result<Vec<PluginApiInfo>> {
-        Ok(vec![])
+/// Default discovery strategy using the platform's standard plugin directory.
+#[derive(Debug, Default, Clone, Copy)]
+pub struct DefaultDiscovery;
+
+impl PluginDiscovery for DefaultDiscovery {
+    fn discover(_directory: &Path) -> Result<Vec<PluginApiInfo>> {
+        // Discovery is implemented in Phase 7 - Native Plugin Architecture.
+        Ok(Vec::new())
     }
 
-    fn is_valid_plugin_file(_path: &PathBuf) -> bool {
+    fn is_valid_plugin_file(_path: &Path) -> bool {
         false
     }
 
     fn standard_plugin_dir() -> PathBuf {
-        // Platform-specific default
         #[cfg(target_os = "windows")]
         {
-            use std::env;
-            let mut dir = env::var("APPDATA").unwrap_or_default();
-            dir.push_opencleaner_plugin_dir();
-            PathBuf::from(dir)
+            std::env::var_os("APPDATA")
+                .map(PathBuf::from)
+                .unwrap_or_default()
+                .join("OpenCleaner")
+                .join("plugins")
         }
         #[cfg(target_os = "linux")]
         {
@@ -98,35 +115,54 @@ impl PluginDiscovery for () {
         }
         #[cfg(target_os = "macos")]
         {
-            std::env::home_dir()
+            std::env::var_os("HOME")
+                .map(PathBuf::from)
                 .unwrap_or_default()
-                .join(".local")
-                .join("share")
-                .join("opencleaner")
+                .join("Library")
+                .join("Application Support")
+                .join("OpenCleaner")
                 .join("plugins")
+        }
+        #[cfg(not(any(target_os = "windows", target_os = "linux", target_os = "macos")))]
+        {
+            std::env::temp_dir().join("opencleaner").join("plugins")
         }
     }
 }
 
-/// Extension trait for PathBuf to add OpenCleaner plugin directory operations.
-trait PathBufExt {
-    fn push_opencleaner_plugin_dir(&mut self);
-}
+#[cfg(test)]
+mod tests {
+    use super::*;
 
-impl PathBufExt for PathBuf {
-    fn push_opencleaner_plugin_dir(&mut self) {
-        // Add platform-specific plugin subdirectory
-        #[cfg(target_os = "windows")]
-        {
-            self.push("OpenCleaner");
-        }
-        #[cfg(target_os = "linux")]
-        {
-            self.push("opencleaner");
-        }
-        #[cfg(target_os = "macos")]
-        {
-            self.push("OpenCleaner");
-        }
+    #[test]
+    fn api_versions_with_same_major_are_compatible() {
+        let current = PluginApiVersion::CURRENT;
+
+        assert!(current.is_compatible(PluginApiVersion { major: 1, minor: 4 }));
+        assert!(!current.is_compatible(PluginApiVersion { major: 2, minor: 0 }));
+    }
+
+    #[test]
+    fn default_api_version_is_current() {
+        assert_eq!(PluginApiVersion::default(), PluginApiVersion::CURRENT);
+    }
+
+    #[test]
+    fn standard_plugin_dir_is_not_empty() {
+        assert!(
+            !DefaultDiscovery::standard_plugin_dir()
+                .as_os_str()
+                .is_empty()
+        );
+    }
+
+    #[test]
+    fn discovery_finds_nothing_until_implemented() {
+        let discovered =
+            DefaultDiscovery::discover(Path::new(".")).expect("discovery stub never fails");
+        assert_eq!(discovered.len(), 0);
+        assert!(!DefaultDiscovery::is_valid_plugin_file(Path::new(
+            "plugin.dll"
+        )));
     }
 }

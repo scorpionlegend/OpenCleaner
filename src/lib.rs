@@ -46,6 +46,19 @@
 //!
 //! Use the [`prelude`] for convenient imports.
 //!
+//! # Module Organization
+//!
+//! ```text
+//! opencleaner
+//! ├── config       configuration types, defaults and validation
+//! ├── diagnostics  logging/diagnostics records, sinks and the diag! macro
+//! ├── engine       engine state, builder and runtime configuration
+//! ├── error        error type, Result alias and I/O context helper
+//! ├── platform     OS abstraction: windows, linux, macos
+//! ├── plugins      native plugin API, loader and registry
+//! └── rules        junk detection rules and file metadata
+//! ```
+//!
 //! # Stability
 //!
 //! `OpenCleaner` is in the `0.x` series: the API is usable but may still change
