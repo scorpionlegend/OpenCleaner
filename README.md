@@ -78,6 +78,20 @@ Development is organized into phases:
 11. **Documentation & Developer Experience** - Complete API docs and examples
 12. **Release Preparation** - crates.io publication and stable release
 
+## Minimum Supported Rust Version (MSRV)
+
+OpenCleaner's MSRV is **Rust 1.85** (required by the 2024 edition).
+
+Policy:
+
+- The MSRV is the oldest Rust version guaranteed to build the crate, and it is
+  verified in CI on every push and pull request.
+- The MSRV is only raised in a **minor** release (never in a patch release) and
+  the change is recorded in the release notes.
+- The MSRV value is kept in sync in `Cargo.toml` (`rust-version`),
+  `clippy.toml` (`msrv`), `src/lib.rs` (`MSRV` constant), and the CI workflow.
+- Dependencies must not require a Rust version newer than the MSRV.
+
 ## License
 
 Licensed under MIT License. See [LICENSE](LICENSE) for details.
