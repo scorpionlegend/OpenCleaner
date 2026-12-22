@@ -324,6 +324,8 @@ pub struct MetadataAnalysis {
     pub directory_class: Option<DirectoryClass>,
     /// Whether the entry looks like a temporary file.
     pub temporary: bool,
+    /// Whether the entry looks like cache data.
+    pub cache: bool,
 }
 
 /// Classification of a file extension.
@@ -425,20 +427,23 @@ pub enum DirectoryClass {
 }
 
 impl DirectoryClass {
-    /// Classify a directory by its final path component (case-insensitive).
-    ///
-    /// Leading dots are ignored, so hidden directories like `.cache` and
-    /// `.logs` are recognized.
-    pub fn classify(path: &std::path::Path) -> Self {
-        match directory_name(path)
-            .as_deref()
-            .map(|name| name.trim_start_matches('.'))
-        {
-            Some("tmp" | "temp") => DirectoryClass::Temporary,
-            Some("cache" | "caches" | "thumbnails") => DirectoryClass::Cache,
-            Some("log" | "logs") => DirectoryClass::Log,
+    /// Classify a directory name (case-insensitive, leading dots ignored).
+    pub fn from_name(name: &str) -> Self {
+        let name = name.trim_start_matches('.').to_lowercase();
+
+        match name.as_str() {
+            "tmp" | "temp" => DirectoryClass::Temporary,
+            "cache" | "caches" | "thumbnails" => DirectoryClass::Cache,
+            "log" | "logs" => DirectoryClass::Log,
             _ => DirectoryClass::Other,
         }
+    }
+
+    /// Classify a directory by its final path component.
+    pub fn classify(path: &std::path::Path) -> Self {
+        directory_name(path).map_or(DirectoryClass::Other, |name| {
+            DirectoryClass::from_name(&name)
+        })
     }
 
     /// Short lowercase label.
@@ -577,6 +582,89 @@ fn temporary_name_reason(name: &str) -> Option<&'static str> {
     None
 }
 
+/// Evidence that a path is cache data.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CacheInfo {
+    /// Combined confidence from all evidence.
+    pub confidence: DetectionConfidence,
+    /// Reasons supporting the classification.
+    pub reasons: Vec<String>,
+}
+
+impl CacheInfo {
+    /// Whether any evidence was found.
+    pub fn is_cache(&self) -> bool {
+        !self.reasons.is_empty()
+    }
+}
+
+/// Identify a path as cache data.
+///
+/// Combines extension, known cache file names and cache directories anywhere
+/// in the path. Returns `None` when there is no evidence.
+pub fn identify_cache(path: &std::path::Path) -> Option<CacheInfo> {
+    let mut reasons = Vec::new();
+    let mut confidence = DetectionConfidence::Low;
+
+    if let Some(info) = analyze_extension(path) {
+        if info.class == ExtensionClass::Cache {
+            reasons.push(format!("cache extension `.{}`", info.extension));
+            confidence = confidence.max(DetectionConfidence::High);
+        }
+    }
+
+    if let Some(name) = path.file_name().map(|name| name.to_string_lossy()) {
+        if let Some(reason) = cache_name_reason(&name) {
+            reasons.push(reason.to_string());
+            confidence = confidence.max(DetectionConfidence::High);
+        }
+    }
+
+    // Cache directories anywhere in the path, e.g. ~/.cache/pip/... .
+    if let Some(component) = cache_component(path) {
+        reasons.push(format!("inside cache directory `{component}`"));
+        confidence = confidence.max(DetectionConfidence::Medium);
+    }
+
+    if reasons.is_empty() {
+        None
+    } else {
+        Some(CacheInfo {
+            confidence,
+            reasons,
+        })
+    }
+}
+
+/// First path component that names a cache directory.
+fn cache_component(path: &std::path::Path) -> Option<String> {
+    path.components().find_map(|component| match component {
+        std::path::Component::Normal(name)
+            if DirectoryClass::from_name(&name.to_string_lossy()) == DirectoryClass::Cache =>
+        {
+            Some(name.to_string_lossy().into_owned())
+        }
+        _ => None,
+    })
+}
+
+/// Name-based cache file patterns.
+// The input is lowercased before comparison, so the case-sensitive
+// extension check is intentional.
+#[allow(clippy::case_sensitive_file_extension_comparisons)]
+fn cache_name_reason(name: &str) -> Option<&'static str> {
+    let name = name.to_lowercase();
+
+    match name.as_str() {
+        "thumbs.db" => Some("thumbnail cache (`Thumbs.db`)"),
+        "iconcache.db" => Some("icon cache (`IconCache.db`)"),
+        _ if name.starts_with("thumbcache_") && name.ends_with(".db") => {
+            Some("thumbnail cache (`thumbcache_*.db`)")
+        }
+        _ => None,
+    }
+}
+
 /// Usage/access information for a file.
 #[derive(Debug, Clone, Default)]
 pub struct UsageInfo {
@@ -655,6 +743,13 @@ impl FileMetadata {
         identify_temporary(&self.path)
     }
 
+    /// Evidence that this entry is cache data, if any.
+    ///
+    /// The result is a hint for the cleaning API; nothing is deleted.
+    pub fn identify_cache(&self) -> Option<CacheInfo> {
+        identify_cache(&self.path)
+    }
+
     /// Derive the analysis facts used by detection.
     pub fn analyze(&self) -> MetadataAnalysis {
         MetadataAnalysis {
@@ -667,6 +762,7 @@ impl FileMetadata {
             extension_class: analyze_extension(&self.path).map(|info| info.class),
             directory_class: self.is_dir.then(|| DirectoryClass::classify(&self.path)),
             temporary: identify_temporary(&self.path).is_some(),
+            cache: identify_cache(&self.path).is_some(),
         }
     }
 }
@@ -1118,6 +1214,62 @@ mod tests {
         let ordinary_metadata = FileMetadata::from_path(&ordinary_path).expect("metadata");
         assert!(ordinary_metadata.identify_temporary().is_none());
         assert!(!ordinary_metadata.analyze().temporary);
+
+        std::fs::remove_dir_all(&base).expect("cleanup");
+    }
+
+    #[test]
+    fn cache_extension_identifies_cache_files() {
+        let info = identify_cache(Path::new("/home/u/app/data.cache")).expect("identified");
+
+        assert!(info.is_cache());
+        assert_eq!(info.confidence, DetectionConfidence::High);
+        assert!(info.reasons.iter().any(|r| r.contains("cache")));
+    }
+
+    #[test]
+    fn known_cache_file_names_are_identified() {
+        for name in ["Thumbs.db", "IconCache.db", "thumbcache_256.db"] {
+            let info = identify_cache(Path::new(name))
+                .unwrap_or_else(|| panic!("{name} should be identified"));
+            assert_eq!(info.confidence, DetectionConfidence::High);
+        }
+
+        assert!(identify_cache(Path::new("thumbcache_256.txt")).is_none());
+    }
+
+    #[test]
+    fn files_inside_cache_directories_are_identified() {
+        for path in [
+            "/home/u/.cache/pip/http-v2/abc",
+            "/var/cache/apt/pkg.deb",
+            "/home/u/Library/Caches/com.example/data",
+        ] {
+            let info = identify_cache(Path::new(path))
+                .unwrap_or_else(|| panic!("{path} should be identified"));
+            assert_eq!(info.confidence, DetectionConfidence::Medium);
+        }
+    }
+
+    #[test]
+    fn ordinary_files_are_not_cache() {
+        assert!(identify_cache(Path::new("/home/u/projects/main.rs")).is_none());
+        assert!(identify_cache(Path::new("/home/u/Cascades/photo.jpg")).is_none());
+        assert!(identify_cache(Path::new("/home/u/photos/cacheable.png")).is_none());
+    }
+
+    #[test]
+    fn real_cache_file_is_identified_through_metadata() {
+        let base = temp_file("cachedir");
+        let cache_dir = base.join("Cache");
+        std::fs::create_dir_all(&cache_dir).expect("create dir");
+        let path = cache_dir.join("data.bin");
+        std::fs::write(&path, b"x").expect("write");
+
+        let metadata = FileMetadata::from_path(&path).expect("metadata");
+
+        assert!(metadata.identify_cache().is_some());
+        assert!(metadata.analyze().cache);
 
         std::fs::remove_dir_all(&base).expect("cleanup");
     }
