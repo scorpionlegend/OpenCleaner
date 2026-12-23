@@ -427,6 +427,28 @@ impl CleaningPlan {
                 continue;
             };
 
+            // Permission validation: removing an entry modifies its parent,
+            // and read-only targets are never removed.
+            if metadata.permissions().readonly() {
+                report.push_failure(CleaningFailure {
+                    path: operation.path.clone(),
+                    reason: "target is read-only".to_string(),
+                });
+                continue;
+            }
+            let parent = operation
+                .path
+                .parent()
+                .filter(|parent| !parent.as_os_str().is_empty())
+                .unwrap_or_else(|| Path::new("."));
+            if !crate::platform::can_write(parent) {
+                report.push_failure(CleaningFailure {
+                    path: operation.path.clone(),
+                    reason: "no write permission on the parent directory".to_string(),
+                });
+                continue;
+            }
+
             // `symlink_metadata` describes the link itself, so removing a
             // symlink is safe: only the link is deleted.
             let result = if metadata.is_dir() {
@@ -992,6 +1014,56 @@ mod tests {
         );
         assert_eq!(report.failures().len(), 0);
 
+        std::fs::remove_dir_all(&base).expect("cleanup");
+    }
+
+    #[test]
+    #[allow(clippy::permissions_set_readonly_false)]
+    fn read_only_files_are_reported_and_preserved() {
+        let base = workspace("readonly-file");
+        let file = base.join("locked.tmp");
+        std::fs::write(&file, b"x").expect("write");
+
+        let mut permissions = std::fs::metadata(&file).expect("metadata").permissions();
+        permissions.set_readonly(true);
+        std::fs::set_permissions(&file, permissions).expect("set readonly");
+
+        let report = approved_plan(&[&file]).execute();
+
+        assert!(file.exists(), "read-only targets are never removed");
+        assert_eq!(report.items_removed(), 0);
+        assert_eq!(report.failures().len(), 1);
+        assert!(report.failures()[0].reason.contains("read-only"));
+
+        let mut permissions = std::fs::metadata(&file).expect("metadata").permissions();
+        permissions.set_readonly(false);
+        std::fs::set_permissions(&file, permissions).expect("restore");
+        std::fs::remove_dir_all(&base).expect("cleanup");
+    }
+
+    #[test]
+    #[allow(clippy::permissions_set_readonly_false)]
+    fn read_only_parent_directory_blocks_removal() {
+        let base = workspace("readonly-parent");
+        let dir = base.join("sealed");
+        let file = dir.join("a.tmp");
+        std::fs::create_dir_all(&dir).expect("create dir");
+        std::fs::write(&file, b"x").expect("write");
+
+        let mut permissions = std::fs::metadata(&dir).expect("metadata").permissions();
+        permissions.set_readonly(true);
+        std::fs::set_permissions(&dir, permissions).expect("set readonly");
+
+        let report = approved_plan(&[&file]).execute();
+
+        assert!(file.exists());
+        assert_eq!(report.items_removed(), 0);
+        assert_eq!(report.failures().len(), 1);
+        assert!(report.failures()[0].reason.contains("parent directory"));
+
+        let mut permissions = std::fs::metadata(&dir).expect("metadata").permissions();
+        permissions.set_readonly(false);
+        std::fs::set_permissions(&dir, permissions).expect("restore");
         std::fs::remove_dir_all(&base).expect("cleanup");
     }
 }
