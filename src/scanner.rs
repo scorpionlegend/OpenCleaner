@@ -211,12 +211,11 @@ impl Scanner {
 
         let mut result = ScanResult::new();
 
-        // A file root is processed directly.
+        // A file root is processed directly - reusing the metadata we
+        // already read instead of touching the filesystem again.
         if !root_metadata.is_dir() {
-            match FileMetadata::from_path(root) {
-                Ok(metadata) => self.visit_file(root, &metadata, &mut result),
-                Err(error) => result.record_error(root, error.to_string()),
-            }
+            let metadata = FileMetadata::from_metadata(root, &root_metadata);
+            self.visit_file(root, &metadata, &mut result);
             self.progress.report(&progress_of(&result));
             return Ok(result);
         }
@@ -264,6 +263,12 @@ impl Scanner {
                 continue;
             }
 
+            // Excluded paths are dropped before any metadata lookup, so an
+            // excluded subtree costs no filesystem calls at all.
+            if self.is_excluded(&path) {
+                continue;
+            }
+
             // Symlinks are cheap to reject with the directory entry's type.
             if let Some(file_type) = file_type {
                 if file_type.is_symlink() && !self.config.follow_symlinks {
@@ -290,11 +295,6 @@ impl Scanner {
             }
 
             result.record_directory();
-
-            // Excluded directories are skipped entirely (no detection, no descent).
-            if self.is_excluded(&path) {
-                continue;
-            }
 
             // Directories can be junk too (e.g. a stale `Temp` folder).
             if let Some(detection) = self.detector.detect_metadata(&metadata) {
@@ -360,13 +360,31 @@ impl Scanner {
                             {
                                 continue;
                             }
+
+                            let path = entry.path();
+                            // Excluded entries are never queued, so no
+                            // metadata lookup happens for them.
+                            if self.is_excluded(&path) {
+                                continue;
+                            }
+
+                            // `file_type` is free on most platforms.
+                            let file_type = entry.file_type().ok();
+                            // Do not stat symlinks that will be skipped.
+                            let metadata = if file_type
+                                .is_some_and(|file_type| file_type.is_symlink())
+                                && !self.config.follow_symlinks
+                            {
+                                None
+                            } else {
+                                entry.metadata().ok()
+                            };
+
                             children.push(QueuedEntry {
-                                path: entry.path(),
+                                path,
                                 depth: depth + 1,
-                                // `file_type` is free on most platforms.
-                                file_type: entry.file_type().ok(),
-                                // Reused later to avoid a second lookup.
-                                metadata: entry.metadata().ok(),
+                                file_type,
+                                metadata,
                             });
                         }
                         Err(error) => result.record_error(path, error.to_string()),
@@ -750,6 +768,28 @@ mod tests {
         let scanned = scanner(config).scan(&base).expect("scan terminates");
 
         assert!(contains(&scanned, "data.tmp"));
+
+        fs::remove_dir_all(&base).expect("cleanup");
+    }
+
+    #[test]
+    fn excluded_entries_are_not_inspected() {
+        let base = workspace("excluded-count");
+        write(
+            &base.join("skipme").join("nested").join("session.tmp"),
+            b"x",
+        );
+        write(&base.join("kept").join("session.tmp"), b"x");
+
+        let config = ScanConfig {
+            exclusion_rules: vec!["skipme".to_string()],
+            ..ScanConfig::default()
+        };
+        let scanned = scanner(config).scan(&base).expect("scan");
+
+        // Only the root, the kept directory and the kept file were visited.
+        assert_eq!(scanned.scanned_entries(), 3);
+        assert_eq!(scanned.errors().len(), 0);
 
         fs::remove_dir_all(&base).expect("cleanup");
     }
