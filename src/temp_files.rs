@@ -54,6 +54,31 @@ pub fn find_stale_temp_files_in(
     max_entries: u64,
 ) -> Vec<StaleTempFile> {
     let mut found = Vec::new();
+
+    walk_files(roots, max_depth, max_entries, |path, metadata, age| {
+        if age >= min_age {
+            found.push(StaleTempFile {
+                path: path.to_path_buf(),
+                size: metadata.len(),
+                age,
+            });
+        }
+    });
+
+    found
+}
+
+/// Walk regular files below `roots`, calling `visit` with the path, metadata
+/// and age of each file.
+///
+/// Visits at most `max_entries` entries and descends at most `max_depth`
+/// levels below each root. Symbolic links are skipped, never followed.
+pub(crate) fn walk_files(
+    roots: &[PathBuf],
+    max_depth: usize,
+    max_entries: u64,
+    mut visit: impl FnMut(&std::path::Path, &std::fs::Metadata, Duration),
+) {
     let mut entries = 0u64;
 
     for root in roots {
@@ -61,7 +86,7 @@ pub fn find_stale_temp_files_in(
 
         while let Some((directory, depth)) = stack.pop() {
             if entries >= max_entries {
-                return found;
+                return;
             }
 
             let Ok(read_dir) = std::fs::read_dir(&directory) else {
@@ -71,7 +96,7 @@ pub fn find_stale_temp_files_in(
             for entry in read_dir.flatten() {
                 entries += 1;
                 if entries > max_entries {
-                    return found;
+                    return;
                 }
 
                 let Ok(file_type) = entry.file_type() else {
@@ -100,18 +125,10 @@ pub fn find_stale_temp_files_in(
                     continue;
                 };
 
-                if age >= min_age {
-                    found.push(StaleTempFile {
-                        path,
-                        size: metadata.len(),
-                        age,
-                    });
-                }
+                visit(&path, &metadata, age);
             }
         }
     }
-
-    found
 }
 
 #[cfg(test)]
