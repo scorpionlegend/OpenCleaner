@@ -205,6 +205,51 @@ impl ApprovalOutcome {
     }
 }
 
+/// Options controlling plan execution.
+#[derive(Debug, Clone)]
+pub struct ExecutionOptions {
+    /// Simulate without deleting.
+    pub dry_run: bool,
+    /// Additional attempts after a locked/busy failure.
+    pub retries: u32,
+    /// Delay between retries.
+    pub retry_delay: std::time::Duration,
+}
+
+impl Default for ExecutionOptions {
+    fn default() -> Self {
+        ExecutionOptions {
+            dry_run: false,
+            retries: 0,
+            retry_delay: std::time::Duration::from_millis(100),
+        }
+    }
+}
+
+impl ExecutionOptions {
+    /// Options for a simulated run.
+    pub fn dry_run() -> Self {
+        ExecutionOptions {
+            dry_run: true,
+            ..ExecutionOptions::default()
+        }
+    }
+
+    /// Set the number of retries for locked files.
+    #[must_use]
+    pub fn with_retries(mut self, retries: u32) -> Self {
+        self.retries = retries;
+        self
+    }
+
+    /// Set the delay between retries.
+    #[must_use]
+    pub fn with_retry_delay(mut self, delay: std::time::Duration) -> Self {
+        self.retry_delay = delay;
+        self
+    }
+}
+
 /// A reviewed set of cleaning operations.
 ///
 /// Operations are ordered deepest-first, and files before directories at the
@@ -387,17 +432,27 @@ impl CleaningPlan {
     /// recursively. Symbolic links are removed themselves, never their
     /// targets.
     pub fn execute(&self) -> CleaningReport {
-        self.run(false)
+        self.execute_with(&ExecutionOptions::default())
+    }
+
+    /// Execute the plan with explicit options.
+    ///
+    /// Locked or busy targets are retried up to [`ExecutionOptions::retries`]
+    /// times with [`ExecutionOptions::retry_delay`] between attempts. With
+    /// `dry_run` the filesystem is not touched.
+    pub fn execute_with(&self, options: &ExecutionOptions) -> CleaningReport {
+        self.run(options)
     }
 
     /// Simulate execution: the report describes what would be removed.
     ///
     /// The filesystem is not touched.
     pub fn preview(&self) -> CleaningReport {
-        self.run(true)
+        self.run(&ExecutionOptions::dry_run())
     }
 
-    fn run(&self, dry_run: bool) -> CleaningReport {
+    fn run(&self, options: &ExecutionOptions) -> CleaningReport {
+        let dry_run = options.dry_run;
         let mut report = CleaningReport::new(dry_run);
         report.record_skipped(u64::try_from(self.skipped.len()).unwrap_or(u64::MAX));
 
@@ -451,10 +506,19 @@ impl CleaningPlan {
 
             // `symlink_metadata` describes the link itself, so removing a
             // symlink is safe: only the link is deleted.
+            let path = &operation.path;
             let result = if metadata.is_dir() {
-                std::fs::remove_dir(&operation.path)
+                remove_with_retries(
+                    || std::fs::remove_dir(path),
+                    options.retries,
+                    options.retry_delay,
+                )
             } else {
-                std::fs::remove_file(&operation.path)
+                remove_with_retries(
+                    || std::fs::remove_file(path),
+                    options.retries,
+                    options.retry_delay,
+                )
             };
 
             match result {
@@ -464,7 +528,7 @@ impl CleaningPlan {
                 }),
                 Err(error) => report.push_failure(CleaningFailure {
                     path: operation.path.clone(),
-                    reason: error.to_string(),
+                    reason: removal_failure_reason(&error),
                 }),
             }
         }
@@ -476,6 +540,49 @@ impl CleaningPlan {
 /// Number of components in a path.
 fn path_depth(path: &Path) -> usize {
     path.components().count()
+}
+
+/// Whether an I/O error indicates a locked or in-use file.
+///
+/// - Windows: sharing violation (32), lock violation (33), access denied (5)
+/// - Unix: resource busy (`EBUSY`, 16), text file busy (`ETXTBSY`, 26)
+pub fn is_busy(error: &std::io::Error) -> bool {
+    match error.raw_os_error() {
+        Some(32 | 33 | 5) if cfg!(windows) => true,
+        Some(16 | 26) if cfg!(unix) => true,
+        _ => false,
+    }
+}
+
+/// Human-readable reason for a failed removal.
+fn removal_failure_reason(error: &std::io::Error) -> String {
+    if is_busy(error) {
+        format!("file is locked or in use: {error}")
+    } else {
+        error.to_string()
+    }
+}
+
+/// Run `attempt`, retrying while the error indicates a locked file.
+///
+/// Gives up after `retries` extra attempts and returns the last error.
+fn remove_with_retries(
+    mut attempt: impl FnMut() -> std::io::Result<()>,
+    retries: u32,
+    delay: std::time::Duration,
+) -> std::io::Result<()> {
+    let mut remaining = retries;
+
+    loop {
+        match attempt() {
+            Ok(()) => return Ok(()),
+            Err(error) if is_busy(&error) && remaining > 0 => {
+                remaining -= 1;
+                std::thread::sleep(delay);
+            }
+            Err(error) => return Err(error),
+        }
+    }
 }
 
 /// Add every entry below `root` as a candidate, inheriting `root`'s
@@ -1065,5 +1172,117 @@ mod tests {
         permissions.set_readonly(false);
         std::fs::set_permissions(&dir, permissions).expect("restore");
         std::fs::remove_dir_all(&base).expect("cleanup");
+    }
+
+    /// An OS error that represents a locked file on this host.
+    fn busy_error() -> std::io::Error {
+        #[cfg(windows)]
+        {
+            std::io::Error::from_raw_os_error(32)
+        }
+        #[cfg(unix)]
+        {
+            std::io::Error::from_raw_os_error(16)
+        }
+        #[cfg(not(any(windows, unix)))]
+        {
+            std::io::Error::other("busy")
+        }
+    }
+
+    #[test]
+    fn busy_errors_are_classified_per_platform() {
+        assert!(is_busy(&busy_error()));
+
+        #[cfg(windows)]
+        {
+            assert!(is_busy(&std::io::Error::from_raw_os_error(33)));
+            assert!(is_busy(&std::io::Error::from_raw_os_error(5)));
+        }
+        #[cfg(unix)]
+        {
+            assert!(is_busy(&std::io::Error::from_raw_os_error(26)));
+        }
+
+        assert!(!is_busy(&std::io::Error::from_raw_os_error(1)));
+    }
+
+    #[test]
+    fn busy_failures_are_labelled() {
+        let reason = removal_failure_reason(&busy_error());
+        assert!(reason.contains("locked or in use"));
+
+        let other = removal_failure_reason(&std::io::Error::from_raw_os_error(1));
+        assert!(!other.contains("locked"));
+        assert_ne!(other.len(), 0);
+    }
+
+    #[test]
+    fn locked_files_are_retried_then_removed() {
+        let attempts = std::cell::Cell::new(0);
+
+        let result = remove_with_retries(
+            || {
+                attempts.set(attempts.get() + 1);
+                if attempts.get() < 3 {
+                    Err(busy_error())
+                } else {
+                    Ok(())
+                }
+            },
+            2,
+            std::time::Duration::ZERO,
+        );
+
+        assert!(result.is_ok());
+        assert_eq!(attempts.get(), 3, "two retries after the first attempt");
+    }
+
+    #[test]
+    fn exhausted_retries_return_the_last_error() {
+        let attempts = std::cell::Cell::new(0);
+
+        let result = remove_with_retries(
+            || {
+                attempts.set(attempts.get() + 1);
+                Err(busy_error())
+            },
+            2,
+            std::time::Duration::ZERO,
+        );
+
+        assert!(result.is_err());
+        assert_eq!(attempts.get(), 3);
+    }
+
+    #[test]
+    fn non_busy_errors_are_not_retried() {
+        let attempts = std::cell::Cell::new(0);
+
+        let result = remove_with_retries(
+            || {
+                attempts.set(attempts.get() + 1);
+                Err(std::io::Error::from_raw_os_error(1))
+            },
+            5,
+            std::time::Duration::ZERO,
+        );
+
+        assert!(result.is_err());
+        assert_eq!(attempts.get(), 1);
+    }
+
+    #[test]
+    fn execution_options_default_to_a_real_run_without_retries() {
+        let options = ExecutionOptions::default();
+
+        assert!(!options.dry_run);
+        assert_eq!(options.retries, 0);
+
+        let configured = ExecutionOptions::dry_run()
+            .with_retries(3)
+            .with_retry_delay(std::time::Duration::from_millis(1));
+        assert!(configured.dry_run);
+        assert_eq!(configured.retries, 3);
     }
 }
