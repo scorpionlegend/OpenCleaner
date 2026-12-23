@@ -21,7 +21,7 @@ pub use api::{PluginApiVersion, PluginFactory};
 pub use loader::{
     LoadedPlugin, PluginLoader, PluginProvider, StaticPlugins, is_plugin_library, library_extension,
 };
-pub use registry::PluginRegistry;
+pub use registry::{PluginInfo, PluginRegistry, PluginState};
 
 /// Metadata describing a native plugin.
 #[derive(Debug, Clone)]
