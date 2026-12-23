@@ -216,6 +216,9 @@ pub struct ExecutionOptions {
     pub retry_delay: std::time::Duration,
     /// Stop at the first failure instead of continuing.
     pub stop_on_failure: bool,
+    /// Restrict removals to this directory (re-checked before each removal,
+    /// with symlinked ancestors resolved).
+    pub boundary: Option<PathBuf>,
 }
 
 impl Default for ExecutionOptions {
@@ -225,6 +228,7 @@ impl Default for ExecutionOptions {
             retries: 0,
             retry_delay: std::time::Duration::from_millis(100),
             stop_on_failure: false,
+            boundary: None,
         }
     }
 }
@@ -256,6 +260,13 @@ impl ExecutionOptions {
     #[must_use]
     pub fn with_stop_on_failure(mut self, stop: bool) -> Self {
         self.stop_on_failure = stop;
+        self
+    }
+
+    /// Restrict removals to `boundary`.
+    #[must_use]
+    pub fn with_boundary(mut self, boundary: impl Into<PathBuf>) -> Self {
+        self.boundary = Some(boundary.into());
         self
     }
 }
@@ -504,6 +515,17 @@ impl CleaningPlan {
             return Err(failure(FailureKind::PermissionDenied, "protected path"));
         }
 
+        // Defense in depth: re-check the boundary with symlinked ancestors
+        // resolved, so a link cannot redirect a removal outside it.
+        if let Some(boundary) = &options.boundary {
+            if !boundary_contains(boundary, path) {
+                return Err(failure(
+                    FailureKind::PermissionDenied,
+                    "outside the approved boundary",
+                ));
+            }
+        }
+
         let Ok(metadata) = path.symlink_metadata() else {
             return Err(failure(FailureKind::NotFound, "no longer accessible"));
         };
@@ -554,6 +576,22 @@ impl CleaningPlan {
             reason: removal_failure_reason(&error),
         })
     }
+}
+
+/// Whether `path` is inside `boundary`, resolving symlinked ancestors.
+///
+/// The boundary itself is never considered removable. Returns `false` when
+/// either path cannot be resolved.
+fn boundary_contains(boundary: &Path, path: &Path) -> bool {
+    let Ok(boundary) = boundary.canonicalize() else {
+        return false;
+    };
+    let parent = path.parent().unwrap_or(path);
+    let Ok(parent) = parent.canonicalize() else {
+        return false;
+    };
+
+    parent.starts_with(&boundary)
 }
 
 /// Number of components in a path.
@@ -1341,12 +1379,61 @@ mod tests {
         assert!(!options.dry_run);
         assert_eq!(options.retries, 0);
         assert!(!options.stop_on_failure);
+        assert!(options.boundary.is_none());
 
         let configured = ExecutionOptions::dry_run()
             .with_retries(3)
             .with_retry_delay(std::time::Duration::from_millis(1));
         assert!(configured.dry_run);
         assert_eq!(configured.retries, 3);
+    }
+
+    #[test]
+    fn execution_enforces_the_boundary() {
+        let base = workspace("exec-boundary");
+        let file = base.join("a.tmp");
+        std::fs::write(&file, b"x").expect("write");
+        let plan = approved_plan(&[&file]);
+
+        let other = workspace("exec-boundary-other");
+        let blocked = plan.execute_with(&ExecutionOptions::default().with_boundary(&other));
+        assert!(file.exists(), "outside the boundary nothing is removed");
+        assert_eq!(blocked.failures().len(), 1);
+        assert!(blocked.failures()[0].reason.contains("boundary"));
+
+        let allowed = plan.execute_with(&ExecutionOptions::default().with_boundary(&base));
+        assert!(!file.exists());
+        assert_eq!(allowed.items_removed(), 1);
+
+        std::fs::remove_dir_all(&base).expect("cleanup");
+        std::fs::remove_dir_all(&other).expect("cleanup");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn symlinked_ancestors_cannot_escape_the_boundary() {
+        let base = workspace("exec-symlink-boundary");
+        let outside = workspace("exec-symlink-outside");
+        let victim = outside.join("victim.tmp");
+        std::fs::write(&victim, b"x").expect("write");
+        std::os::unix::fs::symlink(&outside, base.join("escape")).expect("create symlink");
+
+        // Lexically inside the boundary, but resolves outside it.
+        let sneaky = base.join("escape").join("victim.tmp");
+        let plan = approved_plan(&[&sneaky]);
+
+        let report = plan.execute_with(&ExecutionOptions::default().with_boundary(&base));
+
+        assert!(
+            victim.exists(),
+            "the file outside the boundary is untouched"
+        );
+        assert_eq!(report.items_removed(), 0);
+        assert_eq!(report.failures().len(), 1);
+        assert!(report.failures()[0].reason.contains("boundary"));
+
+        std::fs::remove_dir_all(&base).expect("cleanup");
+        std::fs::remove_dir_all(&outside).expect("cleanup");
     }
 
     #[test]

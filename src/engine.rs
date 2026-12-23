@@ -175,6 +175,23 @@ impl Engine {
         self.scan_internal(path.as_ref(), ProgressHandle::disabled(), token)
     }
 
+    /// Execute a reviewed cleaning plan restricted to `boundary`.
+    ///
+    /// Like [`Engine::clean_plan`], but every removal is re-checked against
+    /// the boundary with symlinked ancestors resolved.
+    pub fn clean_plan_within(
+        &self,
+        plan: &CleaningPlan,
+        boundary: impl AsRef<Path>,
+    ) -> CleaningReport {
+        let options = ExecutionOptions {
+            dry_run: self.is_dry_run(),
+            boundary: Some(boundary.as_ref().to_path_buf()),
+            ..ExecutionOptions::default()
+        };
+        plan.execute_with(&options)
+    }
+
     fn scan_internal(
         &self,
         path: &Path,
@@ -769,10 +786,16 @@ mod tests {
         assert!(file.exists());
         assert_eq!(report.items_removed(), 1, "would remove");
 
-        // Opting out of dry-run performs the removal.
+        // Opting out of dry-run performs the removal - but only inside the
+        // approved boundary.
         let mut engine = Engine::with_defaults().expect("engine initializes");
         engine.set_dry_run(false);
-        let report = engine.clean_plan(&plan);
+
+        let blocked = engine.clean_plan_within(&plan, std::env::temp_dir().join("elsewhere"));
+        assert!(file.exists(), "outside the boundary nothing is removed");
+        assert_eq!(blocked.failures().len(), 1);
+
+        let report = engine.clean_plan_within(&plan, &base);
         assert!(!report.is_dry_run());
         assert!(!file.exists());
         assert_eq!(report.items_removed(), 1);
