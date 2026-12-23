@@ -76,6 +76,135 @@ pub struct SkippedItem {
     pub reason: String,
 }
 
+/// A decision about one candidate.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum ApprovalDecision {
+    /// The item may be cleaned.
+    Approve,
+    /// The item must not be cleaned.
+    Reject,
+}
+
+/// Decides whether a candidate may be cleaned.
+///
+/// Any `Fn(&JunkItem) -> ApprovalDecision` closure is a policy.
+///
+/// A policy only grants approval; it cannot bypass the safety checks in
+/// [`CleaningPlan`] (protected paths, boundaries, existence).
+pub trait ApprovalPolicy: Send + Sync {
+    /// Decide about one candidate.
+    fn decide(&self, item: &JunkItem) -> ApprovalDecision;
+}
+
+impl<F> ApprovalPolicy for F
+where
+    F: Fn(&JunkItem) -> ApprovalDecision + Send + Sync,
+{
+    fn decide(&self, item: &JunkItem) -> ApprovalDecision {
+        self(item)
+    }
+}
+
+/// Approves every candidate.
+///
+/// This bypasses human review; use it only with candidates you already trust.
+#[derive(Debug, Default, Clone, Copy)]
+pub struct ApproveAll;
+
+impl ApprovalPolicy for ApproveAll {
+    fn decide(&self, _item: &JunkItem) -> ApprovalDecision {
+        ApprovalDecision::Approve
+    }
+}
+
+/// Rejects every candidate.
+#[derive(Debug, Default, Clone, Copy)]
+pub struct RejectAll;
+
+impl ApprovalPolicy for RejectAll {
+    fn decide(&self, _item: &JunkItem) -> ApprovalDecision {
+        ApprovalDecision::Reject
+    }
+}
+
+/// Approves items whose size does not exceed a limit.
+#[derive(Debug, Clone, Copy)]
+pub struct ApproveUpToSize {
+    /// Maximum approved size in bytes.
+    pub max_size: u64,
+}
+
+impl ApprovalPolicy for ApproveUpToSize {
+    fn decide(&self, item: &JunkItem) -> ApprovalDecision {
+        if item.size() <= self.max_size {
+            ApprovalDecision::Approve
+        } else {
+            ApprovalDecision::Reject
+        }
+    }
+}
+
+/// One recorded approval decision.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ApprovalRecord {
+    /// The candidate path.
+    pub path: PathBuf,
+    /// The decision taken.
+    pub decision: ApprovalDecision,
+}
+
+/// The result of applying an approval policy to a batch of candidates.
+#[derive(Debug, Default, Clone)]
+pub struct ApprovalOutcome {
+    approvals: Approvals,
+    records: Vec<ApprovalRecord>,
+}
+
+impl ApprovalOutcome {
+    /// Apply `policy` to every candidate.
+    pub fn collect(items: &[JunkItem], policy: &dyn ApprovalPolicy) -> Self {
+        let mut approvals = Approvals::new();
+        let mut records = Vec::with_capacity(items.len());
+
+        for item in items {
+            let decision = policy.decide(item);
+            if decision == ApprovalDecision::Approve {
+                approvals.approve(item.path());
+            }
+            records.push(ApprovalRecord {
+                path: item.path().to_path_buf(),
+                decision,
+            });
+        }
+
+        ApprovalOutcome { approvals, records }
+    }
+
+    /// The approvals to pass to [`CleaningPlan`].
+    pub fn approvals(&self) -> &Approvals {
+        &self.approvals
+    }
+
+    /// Every recorded decision, in candidate order.
+    pub fn records(&self) -> &[ApprovalRecord] {
+        &self.records
+    }
+
+    /// Number of approved candidates.
+    pub fn approved_count(&self) -> usize {
+        self.records
+            .iter()
+            .filter(|record| record.decision == ApprovalDecision::Approve)
+            .count()
+    }
+
+    /// Number of rejected candidates.
+    pub fn rejected_count(&self) -> usize {
+        self.records.len() - self.approved_count()
+    }
+}
+
 /// A reviewed set of cleaning operations.
 ///
 /// Operations are ordered deepest-first, and files before directories at the
@@ -380,5 +509,105 @@ mod tests {
         let result = CleaningPlan::plan(&[item("")], &approvals);
 
         assert!(matches!(result, Err(Error::InvalidPath(_))));
+    }
+
+    fn sized_item(path: impl Into<PathBuf>, size: u64) -> JunkItem {
+        item(path).with_size(size)
+    }
+
+    #[test]
+    fn approve_all_policy_approves_every_candidate() {
+        let items = [sized_item("/tmp/a", 10), sized_item("/tmp/b", 20)];
+
+        let outcome = ApprovalOutcome::collect(&items, &ApproveAll);
+
+        assert_eq!(outcome.approved_count(), 2);
+        assert_eq!(outcome.rejected_count(), 0);
+        assert_eq!(outcome.records().len(), 2);
+        assert!(outcome.approvals().is_approved(Path::new("/tmp/a")));
+    }
+
+    #[test]
+    fn reject_all_policy_approves_nothing() {
+        let items = [sized_item("/tmp/a", 10)];
+
+        let outcome = ApprovalOutcome::collect(&items, &RejectAll);
+
+        assert_eq!(outcome.approved_count(), 0);
+        assert_eq!(outcome.rejected_count(), 1);
+        assert!(outcome.approvals().is_empty());
+    }
+
+    #[test]
+    fn size_limit_policy_selects_by_size() {
+        let items = [sized_item("/tmp/small", 10), sized_item("/tmp/large", 100)];
+
+        let outcome = ApprovalOutcome::collect(&items, &ApproveUpToSize { max_size: 50 });
+
+        assert!(outcome.approvals().is_approved(Path::new("/tmp/small")));
+        assert!(!outcome.approvals().is_approved(Path::new("/tmp/large")));
+        assert_eq!(outcome.approved_count(), 1);
+    }
+
+    #[test]
+    fn closures_are_policies() {
+        let items = [sized_item("/tmp/a", 10)];
+
+        let outcome = ApprovalOutcome::collect(&items, &|item: &JunkItem| {
+            if item.size() > 0 {
+                ApprovalDecision::Approve
+            } else {
+                ApprovalDecision::Reject
+            }
+        });
+
+        assert_eq!(outcome.approved_count(), 1);
+    }
+
+    #[test]
+    fn workflow_feeds_the_cleaning_plan() {
+        let base = workspace("workflow");
+        let approved_file = base.join("keep-me-out-of-plan.tmp");
+        let rejected_file = base.join("rejected.tmp");
+        std::fs::write(&approved_file, b"x").expect("write");
+        std::fs::write(&rejected_file, b"x").expect("write");
+
+        let items = [item(&approved_file), item(&rejected_file)];
+        let outcome = ApprovalOutcome::collect(&items, &|item: &JunkItem| {
+            if item.path() == approved_file {
+                ApprovalDecision::Approve
+            } else {
+                ApprovalDecision::Reject
+            }
+        });
+
+        let plan = CleaningPlan::plan(&items, outcome.approvals()).expect("plan");
+
+        assert_eq!(plan.len(), 1);
+        assert_eq!(plan.operations()[0].path, approved_file);
+        assert!(
+            plan.skipped()
+                .iter()
+                .any(|skipped| skipped.path == rejected_file && skipped.reason == "not approved")
+        );
+
+        std::fs::remove_dir_all(&base).expect("cleanup");
+    }
+
+    #[test]
+    fn approve_all_cannot_bypass_plan_safety() {
+        #[cfg(target_os = "windows")]
+        let protected = PathBuf::from("C:\\Windows\\System32");
+        #[cfg(target_os = "linux")]
+        let protected = PathBuf::from("/usr");
+        #[cfg(target_os = "macos")]
+        let protected = PathBuf::from("/System");
+
+        let items = [item(&protected)];
+        let outcome = ApprovalOutcome::collect(&items, &ApproveAll);
+        let plan = CleaningPlan::plan(&items, outcome.approvals()).expect("plan");
+
+        assert!(plan.is_empty(), "approval never bypasses safety checks");
+        assert_eq!(plan.skipped()[0].reason, "protected path");
     }
 }
