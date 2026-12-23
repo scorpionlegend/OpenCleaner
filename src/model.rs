@@ -564,6 +564,72 @@ impl CleaningReport {
             self.failures.len()
         )
     }
+
+    /// Whether the pass completed without failures.
+    pub fn is_success(&self) -> bool {
+        self.failures.is_empty()
+    }
+
+    /// Number of processed operations (removed + failed).
+    pub fn processed(&self) -> usize {
+        self.removed.len() + self.failures.len()
+    }
+
+    /// Multi-line, human-readable report.
+    pub fn report(&self) -> String {
+        use std::fmt::Write;
+
+        let mut report = String::new();
+        let mode = if self.dry_run {
+            "Cleaning preview (dry run)"
+        } else {
+            "Cleaning report"
+        };
+        let _ = writeln!(report, "{mode}");
+        let _ = writeln!(
+            report,
+            "  {}: {} items, {}",
+            if self.dry_run {
+                "would remove"
+            } else {
+                "removed"
+            },
+            self.items_removed(),
+            format_bytes(self.space_freed())
+        );
+        let _ = writeln!(report, "  skipped: {}", self.skipped);
+        let _ = writeln!(
+            report,
+            "  failed: {} ({} retryable)",
+            self.failures.len(),
+            self.retryable_failures()
+        );
+
+        for (kind, count) in self.failure_kinds() {
+            let _ = writeln!(report, "    - {}: {}", kind.label(), count);
+        }
+
+        for failure in self.failures.iter().take(10) {
+            let _ = writeln!(
+                report,
+                "    - {} [{}]: {}",
+                failure.path.display(),
+                failure.kind.label(),
+                failure.reason
+            );
+        }
+        if self.failures.len() > 10 {
+            let _ = writeln!(report, "    ... and {} more", self.failures.len() - 10);
+        }
+
+        report
+    }
+}
+
+impl std::fmt::Display for CleaningReport {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.summary())
+    }
 }
 
 #[cfg(test)]
@@ -710,6 +776,75 @@ mod tests {
 
         assert!(stats.is_empty());
         assert_eq!(stats.reclaimable_ratio(), 0.0);
+    }
+
+    fn populated_report(dry_run: bool) -> CleaningReport {
+        let mut report = CleaningReport::new(dry_run);
+        report.push_removed(CleanedItem {
+            path: PathBuf::from("/tmp/a.tmp"),
+            size: 1024,
+        });
+        report.push_failure(CleaningFailure {
+            path: PathBuf::from("/tmp/locked"),
+            kind: FailureKind::Locked,
+            reason: "file is locked or in use".to_string(),
+        });
+        report.record_skipped(2);
+        report
+    }
+
+    #[test]
+    fn report_contains_removals_kinds_and_paths() {
+        let report = populated_report(false).report();
+
+        assert!(report.starts_with("Cleaning report"));
+        assert!(report.contains("removed: 1 items"));
+        assert!(report.contains("1.0 KiB"));
+        assert!(report.contains("skipped: 2"));
+        assert!(report.contains("failed: 1 (1 retryable)"));
+        assert!(report.contains("locked: 1"));
+        assert!(report.contains("/tmp/locked"));
+        assert!(report.contains("[locked]"));
+    }
+
+    #[test]
+    fn dry_run_report_is_labelled_as_preview() {
+        let report = populated_report(true).report();
+
+        assert!(report.starts_with("Cleaning preview"));
+        assert!(report.contains("would remove"));
+    }
+
+    #[test]
+    fn report_helpers_summarize_state() {
+        let report = populated_report(false);
+
+        assert!(!report.is_success());
+        assert_eq!(report.processed(), 2);
+        assert_eq!(report.to_string(), report.summary());
+
+        let empty = CleaningReport::new(false);
+        assert!(empty.is_success());
+        assert_eq!(empty.processed(), 0);
+    }
+
+    #[test]
+    fn long_failure_lists_are_truncated() {
+        let mut report = CleaningReport::new(false);
+        for index in 0..12 {
+            report.push_failure(CleaningFailure {
+                path: PathBuf::from(format!("/tmp/f{index}")),
+                kind: FailureKind::Other,
+                reason: "error".to_string(),
+            });
+        }
+
+        let rendered = report.report();
+        assert!(rendered.contains("... and 2 more"));
+        assert!(
+            !rendered.contains("/tmp/f11"),
+            "only the first 10 are listed"
+        );
     }
 
     #[test]
