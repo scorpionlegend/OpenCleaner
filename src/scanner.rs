@@ -108,7 +108,14 @@ impl std::fmt::Debug for ProgressHandle {
     }
 }
 
-/// An entry waiting on the traversal stack.
+/// An open directory reader on the traversal stack.
+struct DirectoryReader {
+    reader: std::fs::ReadDir,
+    path: PathBuf,
+    depth: usize,
+}
+
+/// An entry waiting to be processed.
 struct QueuedEntry {
     path: PathBuf,
     depth: usize,
@@ -119,9 +126,9 @@ struct QueuedEntry {
 
 /// Scans directory trees for potential junk.
 ///
-/// Traversal is iterative and reads each entry's metadata once. Directory
-/// entries provide their file type for free, so symlinks are skipped without
-/// an extra `stat` call when links are not followed.
+/// Traversal is iterative and streams directory entries - one open reader per
+/// depth level - so memory stays `O(depth)` even for directories with millions
+/// of entries. Entries are visited in filesystem order, not sorted.
 #[derive(Debug, Clone)]
 pub struct Scanner {
     detector: Detector,
@@ -221,22 +228,19 @@ impl Scanner {
         }
 
         let mut visited: HashSet<PathBuf> = HashSet::new();
-        let mut stack: Vec<QueuedEntry> = vec![QueuedEntry {
+        let mut pending: Vec<QueuedEntry> = vec![QueuedEntry {
             path: root.to_path_buf(),
             depth: 0,
             file_type: Some(root_metadata.file_type()),
             // The root metadata was obtained with `symlink_metadata`.
             metadata: None,
         }];
+        // Open directory readers, one per depth level: memory stays O(depth)
+        // even for directories with millions of entries.
+        let mut readers: Vec<DirectoryReader> = Vec::new();
         let mut reported_scanned = 0u64;
 
-        while let Some(QueuedEntry {
-            path,
-            depth,
-            file_type,
-            metadata: cached_metadata,
-        }) = stack.pop()
-        {
+        loop {
             // Cooperative cancellation keeps partial results.
             if self.cancellation.is_cancelled() {
                 result.mark_cancelled();
@@ -257,6 +261,21 @@ impl Scanner {
             if self.config.max_entries > 0 && result.scanned_entries() >= self.config.max_entries {
                 break;
             }
+
+            // Next entry: pending first, then stream from the current reader.
+            let next = match pending.pop() {
+                Some(entry) => Some(entry),
+                None => self.next_entry(&mut readers, &mut result),
+            };
+            let Some(QueuedEntry {
+                path,
+                depth,
+                file_type,
+                metadata: cached_metadata,
+            }) = next
+            else {
+                break;
+            };
 
             // Safety: never enter protected system directories.
             if crate::platform::operations().is_system_dir(&path) {
@@ -306,31 +325,7 @@ impl Scanner {
                 );
             }
 
-            // Cycle protection when following links.
-            if self.config.follow_symlinks {
-                match path.canonicalize() {
-                    Ok(canonical) => {
-                        if !visited.insert(canonical) {
-                            continue;
-                        }
-                    }
-                    Err(error) => {
-                        result.record_error(&path, error.to_string());
-                        continue;
-                    }
-                }
-            }
-
-            // Depth limits: `max_depth` counts levels below the root.
-            if depth >= self.config.max_depth {
-                continue;
-            }
-            // Non-recursive scans only inspect the root's direct children.
-            if !self.config.recursive && depth > 0 {
-                continue;
-            }
-
-            self.push_children(&path, depth, &mut result, &mut stack);
+            self.descend(&path, depth, &mut result, &mut visited, &mut readers);
         }
 
         // Final report.
@@ -339,64 +334,110 @@ impl Scanner {
         Ok(result)
     }
 
-    /// Read a directory's children (sorted) onto the traversal stack.
-    fn push_children(
+    /// Open a directory for streaming, respecting cycle and depth limits.
+    fn descend(
         &self,
         path: &Path,
         depth: usize,
         result: &mut ScanResult,
-        stack: &mut Vec<QueuedEntry>,
+        visited: &mut HashSet<PathBuf>,
+        readers: &mut Vec<DirectoryReader>,
     ) {
-        match std::fs::read_dir(path) {
-            Ok(entries) => {
-                let mut children: Vec<QueuedEntry> = Vec::new();
-                for entry in entries {
-                    if self.cancellation.is_cancelled() {
-                        break;
-                    }
-                    match entry {
-                        Ok(entry) => {
-                            if !self.config.include_hidden
-                                && entry.file_name().to_string_lossy().starts_with('.')
-                            {
-                                continue;
-                            }
-
-                            let path = entry.path();
-                            // Excluded entries are never queued, so no
-                            // metadata lookup happens for them.
-                            if self.is_excluded(&path) {
-                                continue;
-                            }
-
-                            // `file_type` is free on most platforms.
-                            let file_type = entry.file_type().ok();
-                            // Do not stat symlinks that will be skipped.
-                            let metadata = if file_type
-                                .is_some_and(|file_type| file_type.is_symlink())
-                                && !self.config.follow_symlinks
-                            {
-                                None
-                            } else {
-                                entry.metadata().ok()
-                            };
-
-                            children.push(QueuedEntry {
-                                path,
-                                depth: depth + 1,
-                                file_type,
-                                metadata,
-                            });
-                        }
-                        Err(error) => result.record_error(path, error.to_string()),
+        // Cycle protection when following links.
+        if self.config.follow_symlinks {
+            match path.canonicalize() {
+                Ok(canonical) => {
+                    if !visited.insert(canonical) {
+                        return;
                     }
                 }
-                // Sort for deterministic order (the stack reverses it).
-                children.sort_by(|a, b| a.path.cmp(&b.path));
-                stack.extend(children.into_iter().rev());
+                Err(error) => {
+                    result.record_error(path, error.to_string());
+                    return;
+                }
             }
+        }
+
+        // Depth limits: `max_depth` counts levels below the root.
+        if depth >= self.config.max_depth {
+            return;
+        }
+        // Non-recursive scans only inspect the root's direct children.
+        if !self.config.recursive && depth > 0 {
+            return;
+        }
+
+        // Open lazily: entries stream in one at a time.
+        match std::fs::read_dir(path) {
+            Ok(reader) => readers.push(DirectoryReader {
+                reader,
+                path: path.to_path_buf(),
+                depth,
+            }),
             Err(error) => result.record_error(path, error.to_string()),
         }
+    }
+
+    /// Take the next entry from the innermost open directory reader.
+    ///
+    /// Applies the hidden and exclusion filters before any metadata lookup,
+    /// and pops exhausted readers.
+    fn next_entry(
+        &self,
+        readers: &mut Vec<DirectoryReader>,
+        result: &mut ScanResult,
+    ) -> Option<QueuedEntry> {
+        while let Some(DirectoryReader {
+            reader,
+            path,
+            depth,
+        }) = readers.last_mut()
+        {
+            let depth = *depth;
+
+            match reader.next() {
+                Some(Ok(entry)) => {
+                    if !self.config.include_hidden
+                        && entry.file_name().to_string_lossy().starts_with('.')
+                    {
+                        continue;
+                    }
+
+                    let path = entry.path();
+                    // Excluded entries are never queued, so no metadata
+                    // lookup happens for them.
+                    if self.is_excluded(&path) {
+                        continue;
+                    }
+
+                    let file_type = entry.file_type().ok();
+                    // Do not stat symlinks that will be skipped.
+                    let metadata = if file_type.is_some_and(|file_type| file_type.is_symlink())
+                        && !self.config.follow_symlinks
+                    {
+                        None
+                    } else {
+                        entry.metadata().ok()
+                    };
+
+                    return Some(QueuedEntry {
+                        path,
+                        depth: depth + 1,
+                        file_type,
+                        metadata,
+                    });
+                }
+                Some(Err(error)) => {
+                    let directory = path.clone();
+                    result.record_error(directory, error.to_string());
+                }
+                None => {
+                    readers.pop();
+                }
+            }
+        }
+
+        None
     }
 
     /// Metadata for a queued entry, reusing directory-entry metadata when
@@ -769,6 +810,25 @@ mod tests {
         let scanned = scanner(config).scan(&base).expect("scan terminates");
 
         assert!(contains(&scanned, "data.tmp"));
+
+        fs::remove_dir_all(&base).expect("cleanup");
+    }
+
+    #[test]
+    fn wide_directories_are_scanned_completely() {
+        let base = workspace("wide");
+        for index in 0..200 {
+            write(&base.join(format!("file-{index}.tmp")), b"x");
+        }
+
+        let scanned = scanner(ScanConfig::default()).scan(&base).expect("scan");
+
+        // The root plus every file.
+        assert_eq!(scanned.scanned_entries(), 201);
+        // Every file is flagged; the workspace directory itself may be too,
+        // since it lives inside the OS temp directory.
+        assert!(scanned.junk_count() >= 200);
+        assert_eq!(scanned.errors().len(), 0);
 
         fs::remove_dir_all(&base).expect("cleanup");
     }
