@@ -301,7 +301,8 @@ impl Scanner {
                 result.push(
                     detection
                         .to_junk_item(&path, metadata.size)
-                        .with_metadata(metadata.clone()),
+                        // The directory branch owns its metadata: move it.
+                        .with_metadata(metadata),
                 );
             }
 

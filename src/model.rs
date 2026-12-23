@@ -95,7 +95,7 @@ pub struct JunkItem {
     confidence: DetectionConfidence,
     reason: String,
     size: u64,
-    metadata: Option<FileMetadata>,
+    metadata: Option<Box<FileMetadata>>,
 }
 
 impl JunkItem {
@@ -129,7 +129,7 @@ impl JunkItem {
     /// metadata.
     #[must_use]
     pub fn with_metadata(mut self, metadata: FileMetadata) -> Self {
-        self.metadata = Some(metadata);
+        self.metadata = Some(Box::new(metadata));
         self
     }
 
@@ -168,7 +168,7 @@ impl JunkItem {
     /// Returns an error if the metadata is not cached and cannot be read.
     pub fn metadata(&self) -> crate::error::Result<FileMetadata> {
         match &self.metadata {
-            Some(metadata) => Ok(metadata.clone()),
+            Some(metadata) => Ok((**metadata).clone()),
             None => FileMetadata::from_path(&self.path),
         }
     }
@@ -188,8 +188,15 @@ pub struct ScanResult {
     directories: u64,
     scanned_bytes: u64,
     errors: Vec<(PathBuf, String)>,
+    error_count: u64,
     cancelled: bool,
 }
+
+/// Maximum number of scan errors kept in memory.
+///
+/// Further errors are counted but not stored, so a scan with millions of
+/// failures cannot exhaust memory.
+pub const MAX_RECORDED_SCAN_ERRORS: usize = 1_000;
 
 impl ScanResult {
     /// Create an empty scan result.
@@ -222,7 +229,10 @@ impl ScanResult {
 
     /// Record an error encountered while scanning `path`.
     pub fn record_error(&mut self, path: impl Into<PathBuf>, message: impl Into<String>) {
-        self.errors.push((path.into(), message.into()));
+        self.error_count += 1;
+        if self.errors.len() < MAX_RECORDED_SCAN_ERRORS {
+            self.errors.push((path.into(), message.into()));
+        }
     }
 
     /// The detected items.
@@ -248,6 +258,11 @@ impl ScanResult {
     /// Errors encountered during the scan.
     pub fn errors(&self) -> &[(PathBuf, String)] {
         &self.errors
+    }
+
+    /// Total number of errors, including ones not recorded in detail.
+    pub fn error_count(&self) -> u64 {
+        self.error_count
     }
 
     /// Mark the scan as cancelled (partial results are kept).
@@ -337,13 +352,13 @@ impl ScanResult {
             );
         }
 
-        if !self.errors.is_empty() {
-            let _ = writeln!(report, "  errors: {}", self.errors.len());
+        if self.error_count > 0 {
+            let _ = writeln!(report, "  errors: {}", self.error_count);
             for (path, message) in self.errors.iter().take(10) {
                 let _ = writeln!(report, "    - {}: {message}", path.display());
             }
-            if self.errors.len() > 10 {
-                let _ = writeln!(report, "    ... and {} more", self.errors.len() - 10);
+            if self.error_count > 10 {
+                let _ = writeln!(report, "    ... and {} more", self.error_count - 10);
             }
         }
 
@@ -799,6 +814,20 @@ mod tests {
 
         assert!(stats.is_empty());
         assert_eq!(stats.reclaimable_ratio(), 0.0);
+    }
+
+    #[test]
+    fn scan_errors_are_bounded_but_counted() {
+        let mut result = ScanResult::new();
+        let total = MAX_RECORDED_SCAN_ERRORS + 5;
+
+        for index in 0..total {
+            result.record_error(format!("/tmp/f{index}"), "denied");
+        }
+
+        assert_eq!(result.errors().len(), MAX_RECORDED_SCAN_ERRORS);
+        assert_eq!(result.error_count(), u64::try_from(total).unwrap());
+        assert!(result.report().contains(&format!("errors: {total}")));
     }
 
     fn populated_report(dry_run: bool) -> CleaningReport {

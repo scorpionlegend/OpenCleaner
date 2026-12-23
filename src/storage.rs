@@ -132,6 +132,13 @@ pub fn analyze_storage_with(
                 bytes: size,
             });
 
+            // Keep the buffer bounded: sort and trim once it grows well past
+            // the requested top-N, so memory stays O(top) instead of O(files).
+            if largest.len() >= bounded_capacity(top) {
+                largest.sort_by(|a, b| b.bytes.cmp(&a.bytes).then_with(|| a.path.cmp(&b.path)));
+                largest.truncate(top);
+            }
+
             let age_index = match metadata
                 .modified()
                 .ok()
@@ -177,6 +184,14 @@ pub fn analyze_storage_with(
         .collect();
 
     analysis
+}
+
+/// Capacity at which the bounded top-N buffer is trimmed.
+///
+/// Keeping a small multiple of `top` avoids sorting on every insertion while
+/// bounding memory.
+fn bounded_capacity(top: usize) -> usize {
+    top.saturating_mul(4).max(1)
 }
 
 #[cfg(test)]
@@ -294,5 +309,27 @@ mod tests {
         assert_eq!(analysis.total_bytes, 0);
         assert_eq!(analysis.average_file_size(), 0);
         assert_eq!(analysis.by_age.len(), 3);
+    }
+
+    #[test]
+    fn largest_file_buffer_stays_bounded() {
+        // Many more files than `top`: the analysis must still be correct.
+        let base = workspace("bounded");
+        for index in 0..64 {
+            write_aged(
+                &base.join(format!("file-{index}.bin")),
+                16 + index,
+                Duration::from_secs(60),
+            );
+        }
+
+        let analysis = analyze_storage_with(&base, 4, 10_000, 3);
+
+        assert_eq!(analysis.largest_files.len(), 3);
+        assert_eq!(analysis.largest_files[0].bytes, 79);
+        assert_eq!(analysis.largest_files[1].bytes, 78);
+        assert_eq!(analysis.largest_files[2].bytes, 77);
+
+        std::fs::remove_dir_all(&base).expect("cleanup");
     }
 }
