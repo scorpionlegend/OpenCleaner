@@ -8,7 +8,7 @@
 //! Nothing in this module deletes anything.
 
 use crate::error::Error;
-use crate::model::{CleanedItem, CleaningFailure, CleaningReport, JunkItem};
+use crate::model::{CleanedItem, CleaningFailure, CleaningReport, FailureKind, JunkItem};
 use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 
@@ -214,6 +214,8 @@ pub struct ExecutionOptions {
     pub retries: u32,
     /// Delay between retries.
     pub retry_delay: std::time::Duration,
+    /// Stop at the first failure instead of continuing.
+    pub stop_on_failure: bool,
 }
 
 impl Default for ExecutionOptions {
@@ -222,6 +224,7 @@ impl Default for ExecutionOptions {
             dry_run: false,
             retries: 0,
             retry_delay: std::time::Duration::from_millis(100),
+            stop_on_failure: false,
         }
     }
 }
@@ -246,6 +249,13 @@ impl ExecutionOptions {
     #[must_use]
     pub fn with_retry_delay(mut self, delay: std::time::Duration) -> Self {
         self.retry_delay = delay;
+        self
+    }
+
+    /// Stop at the first failure instead of continuing with the rest.
+    #[must_use]
+    pub fn with_stop_on_failure(mut self, stop: bool) -> Self {
+        self.stop_on_failure = stop;
         self
     }
 }
@@ -452,12 +462,11 @@ impl CleaningPlan {
     }
 
     fn run(&self, options: &ExecutionOptions) -> CleaningReport {
-        let dry_run = options.dry_run;
-        let mut report = CleaningReport::new(dry_run);
+        let mut report = CleaningReport::new(options.dry_run);
         report.record_skipped(u64::try_from(self.skipped.len()).unwrap_or(u64::MAX));
 
-        for operation in &self.operations {
-            if dry_run {
+        for (index, operation) in self.operations.iter().enumerate() {
+            if options.dry_run {
                 report.push_removed(CleanedItem {
                     path: operation.path.clone(),
                     size: operation.size,
@@ -465,75 +474,88 @@ impl CleaningPlan {
                 continue;
             }
 
-            // Re-validate just before touching the filesystem.
-            if crate::platform::is_protected_path(&operation.path) {
-                report.push_failure(CleaningFailure {
-                    path: operation.path.clone(),
-                    reason: "protected path".to_string(),
-                });
-                continue;
-            }
-
-            let Ok(metadata) = operation.path.symlink_metadata() else {
-                report.push_failure(CleaningFailure {
-                    path: operation.path.clone(),
-                    reason: "no longer accessible".to_string(),
-                });
-                continue;
-            };
-
-            // Permission validation: removing an entry modifies its parent,
-            // and read-only targets are never removed.
-            if metadata.permissions().readonly() {
-                report.push_failure(CleaningFailure {
-                    path: operation.path.clone(),
-                    reason: "target is read-only".to_string(),
-                });
-                continue;
-            }
-            let parent = operation
-                .path
-                .parent()
-                .filter(|parent| !parent.as_os_str().is_empty())
-                .unwrap_or_else(|| Path::new("."));
-            if !crate::platform::can_write(parent) {
-                report.push_failure(CleaningFailure {
-                    path: operation.path.clone(),
-                    reason: "no write permission on the parent directory".to_string(),
-                });
-                continue;
-            }
-
-            // `symlink_metadata` describes the link itself, so removing a
-            // symlink is safe: only the link is deleted.
-            let path = &operation.path;
-            let result = if metadata.is_dir() {
-                remove_with_retries(
-                    || std::fs::remove_dir(path),
-                    options.retries,
-                    options.retry_delay,
-                )
-            } else {
-                remove_with_retries(
-                    || std::fs::remove_file(path),
-                    options.retries,
-                    options.retry_delay,
-                )
-            };
-
-            match result {
+            match Self::attempt_removal(operation, options) {
                 Ok(()) => report.push_removed(CleanedItem {
                     path: operation.path.clone(),
                     size: operation.size,
                 }),
-                Err(error) => report.push_failure(CleaningFailure {
-                    path: operation.path.clone(),
-                    reason: removal_failure_reason(&error),
-                }),
+                Err(failure) => {
+                    report.push_failure(failure);
+
+                    // Fail-fast recovery: stop and account for the remainder.
+                    if options.stop_on_failure {
+                        let remaining = self.operations.len() - index - 1;
+                        report.record_skipped(u64::try_from(remaining).unwrap_or(u64::MAX));
+                        break;
+                    }
+                }
             }
         }
 
         report
+    }
+
+    /// Validate and remove one planned operation.
+    fn attempt_removal(
+        operation: &PlannedOperation,
+        options: &ExecutionOptions,
+    ) -> std::result::Result<(), CleaningFailure> {
+        let path = &operation.path;
+        let failure = |kind: FailureKind, reason: &str| CleaningFailure {
+            path: path.clone(),
+            kind,
+            reason: reason.to_string(),
+        };
+
+        // Re-validate just before touching the filesystem.
+        if crate::platform::is_protected_path(path) {
+            return Err(failure(FailureKind::PermissionDenied, "protected path"));
+        }
+
+        let Ok(metadata) = path.symlink_metadata() else {
+            return Err(failure(FailureKind::NotFound, "no longer accessible"));
+        };
+
+        // Permission validation: removing an entry modifies its parent,
+        // and read-only targets are never removed.
+        if metadata.permissions().readonly() {
+            return Err(failure(
+                FailureKind::PermissionDenied,
+                "target is read-only",
+            ));
+        }
+        let parent = path
+            .parent()
+            .filter(|parent| !parent.as_os_str().is_empty())
+            .unwrap_or_else(|| Path::new("."));
+        if !crate::platform::can_write(parent) {
+            return Err(failure(
+                FailureKind::PermissionDenied,
+                "no write permission on the parent directory",
+            ));
+        }
+
+        // `symlink_metadata` describes the link itself, so removing a
+        // symlink is safe: only the link is deleted.
+        let result = if metadata.is_dir() {
+            remove_with_retries(
+                || std::fs::remove_dir(path),
+                options.retries,
+                options.retry_delay,
+            )
+        } else {
+            remove_with_retries(
+                || std::fs::remove_file(path),
+                options.retries,
+                options.retry_delay,
+            )
+        };
+
+        result.map_err(|error| CleaningFailure {
+            path: path.clone(),
+            kind: classify_failure(path, metadata.is_dir(), &error),
+            reason: removal_failure_reason(&error),
+        })
     }
 }
 
@@ -552,6 +574,25 @@ pub fn is_busy(error: &std::io::Error) -> bool {
         Some(16 | 26) if cfg!(unix) => true,
         _ => false,
     }
+}
+
+/// Classify a removal failure.
+fn classify_failure(path: &Path, was_directory: bool, error: &std::io::Error) -> FailureKind {
+    if is_busy(error) {
+        return FailureKind::Locked;
+    }
+
+    match error.kind() {
+        std::io::ErrorKind::PermissionDenied => FailureKind::PermissionDenied,
+        std::io::ErrorKind::NotFound => FailureKind::NotFound,
+        _ if was_directory && directory_has_entries(path) => FailureKind::DirectoryNotEmpty,
+        _ => FailureKind::Other,
+    }
+}
+
+/// Whether a directory exists and has entries.
+fn directory_has_entries(path: &Path) -> bool {
+    std::fs::read_dir(path).is_ok_and(|mut entries| entries.next().is_some())
 }
 
 /// Human-readable reason for a failed removal.
@@ -975,6 +1016,7 @@ mod tests {
         assert_eq!(report.items_removed(), 0);
         assert_eq!(report.failures().len(), 1);
         assert_eq!(report.failures()[0].path, dir);
+        assert_eq!(report.failures()[0].kind, FailureKind::DirectoryNotEmpty);
 
         std::fs::remove_dir_all(&base).expect("cleanup");
     }
@@ -1010,6 +1052,7 @@ mod tests {
         assert_eq!(report.items_removed(), 0);
         assert_eq!(report.failures().len(), 1);
         assert_eq!(report.failures()[0].path, file);
+        assert_eq!(report.failures()[0].kind, FailureKind::NotFound);
 
         std::fs::remove_dir_all(&base).expect("cleanup");
     }
@@ -1141,6 +1184,7 @@ mod tests {
         assert_eq!(report.items_removed(), 0);
         assert_eq!(report.failures().len(), 1);
         assert!(report.failures()[0].reason.contains("read-only"));
+        assert_eq!(report.failures()[0].kind, FailureKind::PermissionDenied);
 
         let mut permissions = std::fs::metadata(&file).expect("metadata").permissions();
         permissions.set_readonly(false);
@@ -1278,11 +1322,82 @@ mod tests {
 
         assert!(!options.dry_run);
         assert_eq!(options.retries, 0);
+        assert!(!options.stop_on_failure);
 
         let configured = ExecutionOptions::dry_run()
             .with_retries(3)
             .with_retry_delay(std::time::Duration::from_millis(1));
         assert!(configured.dry_run);
         assert_eq!(configured.retries, 3);
+    }
+
+    #[test]
+    fn locked_errors_are_classified() {
+        assert_eq!(
+            classify_failure(Path::new("locked.tmp"), false, &busy_error()),
+            FailureKind::Locked
+        );
+        assert!(FailureKind::Locked.is_retryable());
+        assert!(!FailureKind::PermissionDenied.is_retryable());
+        assert_eq!(FailureKind::Locked.label(), "locked");
+    }
+
+    #[test]
+    fn report_summarizes_failure_kinds() {
+        let mut report = CleaningReport::new(false);
+        report.push_failure(CleaningFailure {
+            path: PathBuf::from("a"),
+            kind: FailureKind::Locked,
+            reason: "locked".to_string(),
+        });
+        report.push_failure(CleaningFailure {
+            path: PathBuf::from("b"),
+            kind: FailureKind::Locked,
+            reason: "locked".to_string(),
+        });
+        report.push_failure(CleaningFailure {
+            path: PathBuf::from("c"),
+            kind: FailureKind::PermissionDenied,
+            reason: "denied".to_string(),
+        });
+
+        assert!(report.has_failures());
+        assert_eq!(report.retryable_failures(), 2);
+        assert_eq!(
+            report.failure_kinds(),
+            vec![(FailureKind::Locked, 2), (FailureKind::PermissionDenied, 1)]
+        );
+    }
+
+    #[test]
+    #[allow(clippy::permissions_set_readonly_false)]
+    fn stop_on_failure_halts_execution() {
+        let base = workspace("fail-fast");
+        let first = base.join("a.tmp");
+        let second = base.join("b.tmp");
+        std::fs::write(&first, b"x").expect("write");
+        std::fs::write(&second, b"x").expect("write");
+
+        for file in [&first, &second] {
+            let mut permissions = std::fs::metadata(file).expect("metadata").permissions();
+            permissions.set_readonly(true);
+            std::fs::set_permissions(file, permissions).expect("readonly");
+        }
+
+        let plan = approved_plan(&[&first, &second]);
+
+        let all = plan.execute();
+        assert_eq!(all.failures().len(), 2, "the default continues");
+
+        let stopped = plan.execute_with(&ExecutionOptions::default().with_stop_on_failure(true));
+        assert_eq!(stopped.failures().len(), 1);
+        assert_eq!(stopped.skipped(), 1, "the remainder is accounted for");
+
+        for file in [&first, &second] {
+            let mut permissions = std::fs::metadata(file).expect("metadata").permissions();
+            permissions.set_readonly(false);
+            std::fs::set_permissions(file, permissions).expect("restore");
+        }
+        std::fs::remove_dir_all(&base).expect("cleanup");
     }
 }

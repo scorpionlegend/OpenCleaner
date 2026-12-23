@@ -411,11 +411,47 @@ pub struct CleanedItem {
     pub size: u64,
 }
 
+/// Category of a cleaning failure.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum FailureKind {
+    /// The target is locked or in use.
+    Locked,
+    /// Insufficient permissions, or a path refused by safety policy.
+    PermissionDenied,
+    /// The target no longer exists.
+    NotFound,
+    /// A directory could not be removed because it is not empty.
+    DirectoryNotEmpty,
+    /// Any other error.
+    Other,
+}
+
+impl FailureKind {
+    /// Short lowercase label.
+    pub fn label(self) -> &'static str {
+        match self {
+            FailureKind::Locked => "locked",
+            FailureKind::PermissionDenied => "permission-denied",
+            FailureKind::NotFound => "not-found",
+            FailureKind::DirectoryNotEmpty => "directory-not-empty",
+            FailureKind::Other => "other",
+        }
+    }
+
+    /// Whether retrying the operation may succeed.
+    pub fn is_retryable(self) -> bool {
+        matches!(self, FailureKind::Locked)
+    }
+}
+
 /// Why an approved item could not be cleaned.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct CleaningFailure {
     /// Path that could not be cleaned.
     pub path: PathBuf,
+    /// Category of the failure.
+    pub kind: FailureKind,
     /// Reason for the failure.
     pub reason: String,
 }
@@ -477,6 +513,35 @@ impl CleaningReport {
     /// Failed removals.
     pub fn failures(&self) -> &[CleaningFailure] {
         &self.failures
+    }
+
+    /// Whether any removal failed.
+    pub fn has_failures(&self) -> bool {
+        !self.failures.is_empty()
+    }
+
+    /// Failures grouped by kind, ordered by count (descending).
+    pub fn failure_kinds(&self) -> Vec<(FailureKind, usize)> {
+        let mut grouped: std::collections::BTreeMap<&'static str, (FailureKind, usize)> =
+            std::collections::BTreeMap::new();
+        for failure in &self.failures {
+            let entry = grouped
+                .entry(failure.kind.label())
+                .or_insert((failure.kind, 0));
+            entry.1 += 1;
+        }
+
+        let mut summary: Vec<(FailureKind, usize)> = grouped.into_values().collect();
+        summary.sort_by_key(|(_, count)| std::cmp::Reverse(*count));
+        summary
+    }
+
+    /// Number of failures that may succeed when retried.
+    pub fn retryable_failures(&self) -> usize {
+        self.failures
+            .iter()
+            .filter(|failure| failure.kind.is_retryable())
+            .count()
     }
 
     /// Whether the report describes a dry run.
@@ -555,6 +620,7 @@ mod tests {
         });
         report.push_failure(CleaningFailure {
             path: PathBuf::from("/tmp/locked"),
+            kind: FailureKind::Locked,
             reason: "file locked".to_string(),
         });
         report.record_skipped(3);
