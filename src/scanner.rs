@@ -1279,4 +1279,28 @@ mod tests {
 
         fs::remove_dir_all(&base).expect("cleanup");
     }
+
+    #[test]
+    fn zero_progress_interval_reports_only_the_final_state() {
+        let base = workspace("progress-final");
+        for index in 0..3 {
+            write(&base.join(format!("file-{index}.tmp")), b"x");
+        }
+
+        let reports = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let buffer = std::sync::Arc::clone(&reports);
+        let scanned = scanner(ScanConfig::default())
+            .with_progress(move |progress: &crate::model::ScanProgress| {
+                buffer.lock().expect("lock").push(*progress);
+            })
+            .with_progress_interval(0)
+            .scan(&base)
+            .expect("scan");
+
+        let reports = reports.lock().expect("lock");
+        assert_eq!(reports.len(), 1, "only the final report");
+        assert_eq!(reports[0].scanned, scanned.scanned_entries());
+
+        fs::remove_dir_all(&base).expect("cleanup");
+    }
 }

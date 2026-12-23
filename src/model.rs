@@ -849,6 +849,39 @@ mod tests {
         assert!(result.report().contains(&format!("errors: {total}")));
     }
 
+    #[test]
+    fn merge_combines_results() {
+        let mut left = ScanResult::new();
+        left.record_file(10);
+        left.record_error("/tmp/a", "denied");
+        left.push(
+            JunkItem::new(
+                "/tmp/a.tmp",
+                JunkCategory::Temporary,
+                DetectionConfidence::High,
+                "x",
+            )
+            .with_size(10),
+        );
+
+        let mut right = ScanResult::new();
+        right.record_file(20);
+        right.record_directory();
+        right.record_error("/tmp/b", "denied");
+        right.mark_cancelled();
+
+        left.merge(right);
+
+        let stats = left.storage();
+        assert_eq!(stats.entries, 3);
+        assert_eq!(stats.files, 2);
+        assert_eq!(stats.directories, 1);
+        assert_eq!(stats.scanned_bytes, 30);
+        assert_eq!(left.junk_count(), 1);
+        assert_eq!(left.error_count(), 2);
+        assert!(left.is_cancelled(), "cancelled is OR-ed");
+    }
+
     fn populated_report(dry_run: bool) -> CleaningReport {
         let mut report = CleaningReport::new(dry_run);
         report.push_removed(CleanedItem {

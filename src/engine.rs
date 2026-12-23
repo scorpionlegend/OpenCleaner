@@ -886,4 +886,65 @@ mod tests {
 
         assert!(matches!(Engine::new(config), Err(Error::Config(_))));
     }
+
+    #[test]
+    fn scan_dir_with_progress_reports_the_final_state() {
+        use std::sync::{Arc, Mutex};
+
+        let base =
+            std::env::temp_dir().join(format!("opencleaner-progress-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        std::fs::create_dir_all(&base).expect("create dir");
+        std::fs::write(base.join("session.tmp"), b"x").expect("write");
+
+        let engine = Engine::with_defaults().expect("engine initializes");
+        let reports = Arc::new(Mutex::new(Vec::new()));
+        let buffer = Arc::clone(&reports);
+
+        let scanned = engine
+            .scan_dir_with_progress(&base, move |progress: &crate::model::ScanProgress| {
+                buffer.lock().expect("lock").push(*progress);
+            })
+            .expect("scan");
+
+        let reports = reports.lock().expect("lock");
+        let final_report = reports.last().expect("final report");
+        assert_eq!(final_report.scanned, scanned.scanned_entries());
+        assert_eq!(final_report.matched, scanned.junk_count() as u64);
+
+        std::fs::remove_dir_all(&base).expect("cleanup");
+    }
+
+    #[test]
+    fn parallel_engine_scan_matches_sequential() {
+        let base =
+            std::env::temp_dir().join(format!("opencleaner-parallel-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        for index in 0..5 {
+            let directory = base.join(format!("dir-{index}")).join("nested");
+            std::fs::create_dir_all(&directory).expect("create dir");
+            std::fs::write(directory.join("session.tmp"), b"x").expect("write");
+        }
+
+        let engine = Engine::with_defaults().expect("engine initializes");
+        let sequential = engine.scan_dir(&base).expect("sequential");
+        let parallel = engine.scan_dir_parallel(&base, 4).expect("parallel");
+
+        let mut sequential_paths: Vec<_> = sequential
+            .items()
+            .iter()
+            .map(|item| item.path().to_path_buf())
+            .collect();
+        let mut parallel_paths: Vec<_> = parallel
+            .items()
+            .iter()
+            .map(|item| item.path().to_path_buf())
+            .collect();
+        sequential_paths.sort();
+        parallel_paths.sort();
+
+        assert_eq!(sequential_paths, parallel_paths);
+
+        std::fs::remove_dir_all(&base).expect("cleanup");
+    }
 }
