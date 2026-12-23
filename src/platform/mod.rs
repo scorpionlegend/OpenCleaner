@@ -403,6 +403,44 @@ fn normalized_unique(paths: Vec<PathBuf>) -> Vec<PathBuf> {
     unique
 }
 
+/// Whether a path is protected against automatic cleaning.
+///
+/// Protected paths are system directories, filesystem roots, the home
+/// directory itself, and the platform's temp/cache/log roots (their contents
+/// may be cleaned, the roots themselves may not).
+pub fn is_protected_path(path: &Path) -> bool {
+    let operations = operations();
+
+    // System directories.
+    if operations.is_system_dir(path) {
+        return true;
+    }
+
+    // Filesystem roots have no parent.
+    if path.parent().is_none() {
+        return true;
+    }
+
+    // The home directory itself.
+    for variable in ["HOME", "USERPROFILE"] {
+        if let Some(home) = std::env::var_os(variable).map(PathBuf::from) {
+            if operations.paths_equal(path, &home) {
+                return true;
+            }
+        }
+    }
+
+    // Platform temp/cache/log roots: clean their contents, never the root.
+    let roots = temp_dirs()
+        .into_iter()
+        .chain(cache_dirs())
+        .chain(log_dirs());
+
+    roots
+        .into_iter()
+        .any(|root| operations.paths_equal(path, &root))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

@@ -167,7 +167,7 @@ impl Detector {
         metadata: Option<&FileMetadata>,
     ) -> Option<Detection> {
         // Safety: never flag protected paths (system dirs, roots, home, ...).
-        if Self::is_protected_path(path) || self.is_excluded(path) {
+        if crate::platform::is_protected_path(path) || self.is_excluded(path) {
             return None;
         }
 
@@ -266,40 +266,6 @@ impl Detector {
             confidence,
             reasons,
         })
-    }
-
-    /// Whether a path must never be flagged.
-    fn is_protected_path(path: &Path) -> bool {
-        let operations = crate::platform::operations();
-
-        // System directories.
-        if operations.is_system_dir(path) {
-            return true;
-        }
-
-        // Filesystem roots have no parent.
-        if path.parent().is_none() {
-            return true;
-        }
-
-        // The home directory itself.
-        for variable in ["HOME", "USERPROFILE"] {
-            if let Some(home) = std::env::var_os(variable).map(PathBuf::from) {
-                if operations.paths_equal(path, &home) {
-                    return true;
-                }
-            }
-        }
-
-        // Platform temp/cache/log roots: clean their contents, never the root.
-        let roots = crate::platform::temp_dirs()
-            .into_iter()
-            .chain(crate::platform::cache_dirs())
-            .chain(crate::platform::log_dirs());
-
-        roots
-            .into_iter()
-            .any(|root| operations.paths_equal(path, &root))
     }
 
     /// Whether a path matches a user exclusion pattern.

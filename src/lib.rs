@@ -50,17 +50,17 @@
 //!
 //! ```text
 //! opencleaner
-//! ├── config       configuration types, defaults and validation
-//! ├── detection    consolidated detector producing categorized detections
-//! ├── diagnostics  logging/diagnostics records, sinks and the diag! macro
-//! ├── engine       engine state, builder and runtime configuration
-//! ├── error        error type, Result alias and I/O context helper
-//! ├── exclusion    exclusion rules (substring, component, extension, glob)
-//! ├── model        shared data structures (junk items, scan and clean results)
-//! ├── platform     OS abstraction: windows, linux, macos
-//! ├── plugins      native plugin API, loader and registry
-//! ├── rules        junk detection rules and file metadata
-//! └── scanner      recursive filesystem scanning
+//! â”œâ”€â”€ config       configuration types, defaults and validation
+//! â”œâ”€â”€ detection    consolidated detector producing categorized detections
+//! â”œâ”€â”€ diagnostics  logging/diagnostics records, sinks and the diag! macro
+//! â”œâ”€â”€ engine       engine state, builder and runtime configuration
+//! â”œâ”€â”€ error        error type, Result alias and I/O context helper
+//! â”œâ”€â”€ exclusion    exclusion rules (substring, component, extension, glob)
+//! â”œâ”€â”€ model        shared data structures (junk items, scan and clean results)
+//! â”œâ”€â”€ platform     OS abstraction: windows, linux, macos
+//! â”œâ”€â”€ plugins      native plugin API, loader and registry
+//! â”œâ”€â”€ rules        junk detection rules and file metadata
+//! â””â”€â”€ scanner      recursive filesystem scanning
 //! ```
 //!
 //! # Stability
@@ -97,6 +97,7 @@ pub mod plugin_version {
 }
 
 /// Module declarations
+pub mod cleaning;
 pub mod config;
 pub mod detection;
 pub mod diagnostics;
@@ -109,6 +110,7 @@ pub mod plugins;
 pub mod rules;
 pub mod scanner;
 
+pub use cleaning::*;
 pub use config::*;
 pub use detection::*;
 pub use engine::*;
