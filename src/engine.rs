@@ -8,7 +8,7 @@ use crate::model::{CleaningReport, ScanResult};
 use crate::platform::{Platform, current_platform, platform_name};
 use crate::plugins::PluginRegistry;
 use crate::rules::RuleSet;
-use crate::scanner::Scanner;
+use crate::scanner::{ProgressHandle, Scanner};
 use std::path::Path;
 
 /// The main `OpenCleaner` engine.
@@ -131,16 +131,37 @@ impl Engine {
     /// Returns an error only when the root path cannot be read. Errors below
     /// the root are collected in the returned [`ScanResult`].
     pub fn scan_dir(&self, path: impl AsRef<Path>) -> Result<ScanResult, Error> {
+        self.scan_internal(path.as_ref(), ProgressHandle::disabled())
+    }
+
+    /// Scan a directory tree and report progress to `reporter`.
+    ///
+    /// The reporter is called periodically during the scan and once when it
+    /// finishes.
+    ///
+    /// # Errors
+    ///
+    /// See [`Engine::scan_dir`].
+    pub fn scan_dir_with_progress(
+        &self,
+        path: impl AsRef<Path>,
+        reporter: impl crate::scanner::ProgressReporter + 'static,
+    ) -> Result<ScanResult, Error> {
+        self.scan_internal(path.as_ref(), ProgressHandle::new(reporter))
+    }
+
+    fn scan_internal(&self, path: &Path, progress: ProgressHandle) -> Result<ScanResult, Error> {
         crate::diag!(
             self.diagnostics,
             Level::Debug,
             "engine",
             "scanning {}",
-            path.as_ref().display()
+            path.display()
         );
 
         let scanner = Scanner::new(self.detector.clone(), self.config.scanning.clone())
-            .with_exclusions(self.config.cleaning.exclusions.iter().cloned());
+            .with_exclusions(self.config.cleaning.exclusions.iter().cloned())
+            .with_progress_handle(progress);
         let result = scanner.scan(path)?;
 
         crate::diag!(

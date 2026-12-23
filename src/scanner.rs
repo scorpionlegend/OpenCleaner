@@ -13,10 +13,68 @@ use crate::config::ScanConfig;
 use crate::detection::Detector;
 use crate::error::{Error, IoResultExt};
 use crate::exclusion::ExclusionSet;
-use crate::model::ScanResult;
+use crate::model::{ScanProgress, ScanResult};
 use crate::rules::FileMetadata;
 use std::collections::HashSet;
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
+
+/// Receives scan progress updates.
+///
+/// Any `Fn(&ScanProgress)` closure is a reporter.
+pub trait ProgressReporter: Send + Sync {
+    /// Called periodically during a scan, and once when it finishes.
+    fn report(&self, progress: &ScanProgress);
+}
+
+impl<F> ProgressReporter for F
+where
+    F: Fn(&ScanProgress) + Send + Sync,
+{
+    fn report(&self, progress: &ScanProgress) {
+        self(progress);
+    }
+}
+
+/// Handle to an optional progress reporter.
+#[derive(Clone, Default)]
+pub struct ProgressHandle {
+    reporter: Option<Arc<dyn ProgressReporter>>,
+}
+
+impl ProgressHandle {
+    /// A handle that discards reports.
+    pub fn disabled() -> Self {
+        ProgressHandle::default()
+    }
+
+    /// A handle forwarding to `reporter`.
+    pub fn new(reporter: impl ProgressReporter + 'static) -> Self {
+        ProgressHandle {
+            reporter: Some(Arc::new(reporter)),
+        }
+    }
+
+    /// Whether reports are forwarded.
+    pub fn is_enabled(&self) -> bool {
+        self.reporter.is_some()
+    }
+
+    /// Forward a report, if a reporter is installed.
+    pub fn report(&self, progress: &ScanProgress) {
+        if let Some(reporter) = &self.reporter {
+            reporter.report(progress);
+        }
+    }
+}
+
+impl std::fmt::Debug for ProgressHandle {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ProgressHandle")
+            .field("enabled", &self.is_enabled())
+            .finish()
+    }
+}
 
 /// Scans directory trees for potential junk.
 ///
@@ -28,16 +86,46 @@ pub struct Scanner {
     detector: Detector,
     config: ScanConfig,
     exclusions: ExclusionSet,
+    progress: ProgressHandle,
+    /// Report every N visited entries (0 = only the final report).
+    progress_interval: u64,
 }
 
 impl Scanner {
+    /// Default progress reporting interval (in entries).
+    pub const DEFAULT_PROGRESS_INTERVAL: u64 = 256;
+
     /// Create a scanner.
     pub fn new(detector: Detector, config: ScanConfig) -> Self {
         Scanner {
             exclusions: ExclusionSet::from_patterns(config.exclusion_rules.clone()),
             detector,
             config,
+            progress: ProgressHandle::disabled(),
+            progress_interval: Scanner::DEFAULT_PROGRESS_INTERVAL,
         }
+    }
+
+    /// Install a progress reporter.
+    #[must_use]
+    pub fn with_progress(mut self, reporter: impl ProgressReporter + 'static) -> Self {
+        self.progress = ProgressHandle::new(reporter);
+        self
+    }
+
+    /// Install a prepared progress handle.
+    #[must_use]
+    pub fn with_progress_handle(mut self, progress: ProgressHandle) -> Self {
+        self.progress = progress;
+        self
+    }
+
+    /// Set how often progress is reported, in visited entries
+    /// (0 = only the final report).
+    #[must_use]
+    pub fn with_progress_interval(mut self, interval: u64) -> Self {
+        self.progress_interval = interval;
+        self
     }
 
     /// Add path exclusion patterns (case-insensitive substrings).
@@ -79,14 +167,26 @@ impl Scanner {
                 Ok(metadata) => self.visit_file(root, &metadata, &mut result),
                 Err(error) => result.record_error(root, error.to_string()),
             }
+            self.progress.report(&progress_of(&result));
             return Ok(result);
         }
 
         let mut visited: HashSet<PathBuf> = HashSet::new();
         let mut stack: Vec<(PathBuf, usize, Option<std::fs::FileType>)> =
             vec![(root.to_path_buf(), 0, Some(root_metadata.file_type()))];
+        let mut reported_scanned = 0u64;
 
         while let Some((path, depth, file_type)) = stack.pop() {
+            // Progress reporting (before processing the next entry).
+            let scanned = result.scanned_entries();
+            if scanned != reported_scanned
+                && self.progress_interval > 0
+                && scanned % self.progress_interval == 0
+            {
+                reported_scanned = scanned;
+                self.progress.report(&progress_of(&result));
+            }
+
             // Entry budget.
             if self.config.max_entries > 0 && result.scanned_entries() >= self.config.max_entries {
                 break;
@@ -160,34 +260,48 @@ impl Scanner {
                 continue;
             }
 
-            match std::fs::read_dir(&path) {
-                Ok(entries) => {
-                    let mut children: Vec<(PathBuf, Option<std::fs::FileType>)> = Vec::new();
-                    for entry in entries {
-                        match entry {
-                            Ok(entry) => {
-                                if !self.config.include_hidden
-                                    && entry.file_name().to_string_lossy().starts_with('.')
-                                {
-                                    continue;
-                                }
-                                // `file_type` is free on most platforms.
-                                children.push((entry.path(), entry.file_type().ok()));
-                            }
-                            Err(error) => result.record_error(&path, error.to_string()),
-                        }
-                    }
-                    // Sort for deterministic order (the stack reverses it).
-                    children.sort_by(|a, b| a.0.cmp(&b.0));
-                    for (child, file_type) in children.into_iter().rev() {
-                        stack.push((child, depth + 1, file_type));
-                    }
-                }
-                Err(error) => result.record_error(&path, error.to_string()),
-            }
+            self.push_children(&path, depth, &mut result, &mut stack);
         }
 
+        // Final report.
+        self.progress.report(&progress_of(&result));
+
         Ok(result)
+    }
+
+    /// Read a directory's children (sorted) onto the traversal stack.
+    fn push_children(
+        &self,
+        path: &Path,
+        depth: usize,
+        result: &mut ScanResult,
+        stack: &mut Vec<(PathBuf, usize, Option<std::fs::FileType>)>,
+    ) {
+        match std::fs::read_dir(path) {
+            Ok(entries) => {
+                let mut children: Vec<(PathBuf, Option<std::fs::FileType>)> = Vec::new();
+                for entry in entries {
+                    match entry {
+                        Ok(entry) => {
+                            if !self.config.include_hidden
+                                && entry.file_name().to_string_lossy().starts_with('.')
+                            {
+                                continue;
+                            }
+                            // `file_type` is free on most platforms.
+                            children.push((entry.path(), entry.file_type().ok()));
+                        }
+                        Err(error) => result.record_error(path, error.to_string()),
+                    }
+                }
+                // Sort for deterministic order (the stack reverses it).
+                children.sort_by(|a, b| a.0.cmp(&b.0));
+                for (child, file_type) in children.into_iter().rev() {
+                    stack.push((child, depth + 1, file_type));
+                }
+            }
+            Err(error) => result.record_error(path, error.to_string()),
+        }
     }
 
     /// Process a single file entry.
@@ -253,6 +367,15 @@ impl Scanner {
 /// Extension without a leading dot, lowercased.
 fn normalize_extension(extension: &str) -> String {
     extension.trim_start_matches('.').to_lowercase()
+}
+
+/// Progress snapshot for a partial scan result.
+fn progress_of(result: &ScanResult) -> ScanProgress {
+    ScanProgress {
+        scanned: result.scanned_entries(),
+        matched: result.junk_count() as u64,
+        bytes: result.total_size(),
+    }
 }
 
 #[cfg(test)]
@@ -611,5 +734,52 @@ mod tests {
         assert!(!contains(&scanned, "large.tmp"));
 
         fs::remove_dir_all(&base).expect("cleanup");
+    }
+
+    #[test]
+    fn progress_is_reported_during_and_after_the_scan() {
+        let base = workspace("progress");
+        for index in 0..3 {
+            write(&base.join(format!("file-{index}.tmp")), b"x");
+        }
+
+        let reports = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let buffer = std::sync::Arc::clone(&reports);
+        let scanner = scanner(ScanConfig::default())
+            .with_progress(move |progress: &crate::model::ScanProgress| {
+                buffer.lock().expect("lock").push(*progress);
+            })
+            .with_progress_interval(1);
+
+        let result = scanner.scan(&base).expect("scan");
+
+        let reports = reports.lock().expect("lock");
+        assert!(reports.len() >= 2, "periodic and final reports expected");
+
+        // Monotonic progress.
+        let mut last = 0;
+        for report in reports.iter() {
+            assert!(report.scanned >= last);
+            last = report.scanned;
+        }
+
+        // The final report reflects the finished scan.
+        let final_report = reports.last().expect("final report");
+        assert_eq!(final_report.scanned, result.scanned_entries());
+        assert_eq!(final_report.matched, result.junk_count() as u64);
+        assert_eq!(final_report.bytes, result.total_size());
+
+        fs::remove_dir_all(&base).expect("cleanup");
+    }
+
+    #[test]
+    fn disabled_progress_handle_reports_nothing() {
+        let handle = ProgressHandle::disabled();
+        assert!(!handle.is_enabled());
+        // Must not panic.
+        handle.report(&crate::model::ScanProgress::default());
+
+        let handle = ProgressHandle::new(|_progress: &crate::model::ScanProgress| {});
+        assert!(handle.is_enabled());
     }
 }
