@@ -210,6 +210,34 @@ impl Engine {
         plan.execute_with(&options)
     }
 
+    /// Scan a directory tree using multiple threads.
+    ///
+    /// See [`Scanner::scan_parallel`] for the semantics (`workers` of 0 uses
+    /// the available parallelism).
+    ///
+    /// # Errors
+    ///
+    /// See [`Engine::scan_dir`].
+    pub fn scan_dir_parallel(
+        &self,
+        path: impl AsRef<Path>,
+        workers: usize,
+    ) -> Result<ScanResult, Error> {
+        crate::diag!(
+            self.diagnostics,
+            Level::Debug,
+            "engine",
+            "parallel scan of {} (workers: {})",
+            path.as_ref().display(),
+            workers
+        );
+
+        let scanner = Scanner::new(self.detector.clone(), self.config.scanning.clone())
+            .with_exclusions(self.config.cleaning.exclusions.iter().cloned());
+
+        scanner.scan_parallel(path, workers)
+    }
+
     fn scan_internal(
         &self,
         path: &Path,

@@ -270,6 +270,25 @@ impl ScanResult {
         self.cancelled = true;
     }
 
+    /// Merge another result into this one.
+    ///
+    /// Counters are summed, errors respect the recorded cap, and the
+    /// cancelled flag is combined with OR.
+    pub fn merge(&mut self, other: ScanResult) {
+        self.items.extend(other.items);
+        self.scanned_entries += other.scanned_entries;
+        self.files += other.files;
+        self.directories += other.directories;
+        self.scanned_bytes += other.scanned_bytes;
+        self.error_count += other.error_count;
+        for error in other.errors {
+            if self.errors.len() < MAX_RECORDED_SCAN_ERRORS {
+                self.errors.push(error);
+            }
+        }
+        self.cancelled |= other.cancelled;
+    }
+
     /// Whether the scan was cancelled before completing.
     pub fn is_cancelled(&self) -> bool {
         self.cancelled

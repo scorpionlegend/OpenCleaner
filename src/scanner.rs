@@ -334,6 +334,126 @@ impl Scanner {
         Ok(result)
     }
 
+    /// Scan `root` using up to `workers` threads.
+    ///
+    /// The root's direct children are distributed over worker threads, each
+    /// scanning its subtree sequentially. Results are merged, so item order is
+    /// not preserved. Progress is reported once at the end.
+    ///
+    /// `workers` of 0 uses the available parallelism; 1 (or a non-directory
+    /// root) falls back to [`Scanner::scan`].
+    ///
+    /// `max_entries` applies per worker in parallel mode, so the combined scan
+    /// may visit up to `workers * max_entries` entries.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error only when the root itself cannot be read.
+    pub fn scan_parallel(
+        &self,
+        root: impl AsRef<Path>,
+        workers: usize,
+    ) -> Result<ScanResult, Error> {
+        let root = root.as_ref();
+        let root_metadata = root
+            .symlink_metadata()
+            .with_fs_context("read metadata", root)?;
+
+        let workers = if workers == 0 {
+            std::thread::available_parallelism().map_or(1, std::num::NonZeroUsize::get)
+        } else {
+            workers
+        };
+
+        // Non-recursive scans and plain files do not benefit from splitting.
+        if workers <= 1 || !root_metadata.is_dir() || !self.config.recursive {
+            return self.scan(root);
+        }
+
+        let mut merged = ScanResult::new();
+
+        // Visit the root itself exactly like a sequential scan would.
+        if !crate::platform::operations().is_system_dir(root) && !self.is_excluded(root) {
+            let metadata = FileMetadata::from_metadata(root, &root_metadata);
+            merged.record_directory();
+            if let Some(detection) = self.detector.detect_metadata(&metadata) {
+                merged.push(
+                    detection
+                        .to_junk_item(root, metadata.size)
+                        .with_metadata(metadata),
+                );
+            }
+        }
+
+        // Collect the root's children as work items.
+        let mut work: Vec<PathBuf> = Vec::new();
+        match std::fs::read_dir(root) {
+            Ok(entries) => {
+                for entry in entries.flatten() {
+                    if !self.config.include_hidden
+                        && entry.file_name().to_string_lossy().starts_with('.')
+                    {
+                        continue;
+                    }
+                    let path = entry.path();
+                    if self.is_excluded(&path) {
+                        continue;
+                    }
+                    work.push(path);
+                }
+            }
+            Err(error) => merged.record_error(root, error.to_string()),
+        }
+
+        // One sequential scanner per worker: depth is reduced by one level,
+        // progress is disabled (workers would report partial counts) and the
+        // cancellation token is shared.
+        let worker_config = ScanConfig {
+            max_depth: self.config.max_depth.saturating_sub(1),
+            ..self.config.clone()
+        };
+        let worker_scanner = Scanner {
+            detector: self.detector.clone(),
+            config: worker_config,
+            exclusions: self.exclusions.clone(),
+            progress: ProgressHandle::disabled(),
+            progress_interval: 0,
+            cancellation: self.cancellation.clone(),
+        };
+
+        let chunk_size = work.len().div_ceil(workers).max(1);
+
+        std::thread::scope(|scope| {
+            let handles: Vec<_> = work
+                .chunks(chunk_size)
+                .map(|chunk| {
+                    let worker_scanner = &worker_scanner;
+                    scope.spawn(move || {
+                        let mut local = ScanResult::new();
+                        for path in chunk {
+                            match worker_scanner.scan(path) {
+                                Ok(result) => local.merge(result),
+                                Err(error) => local.record_error(path, error.to_string()),
+                            }
+                        }
+                        local
+                    })
+                })
+                .collect();
+
+            for handle in handles {
+                match handle.join() {
+                    Ok(local) => merged.merge(local),
+                    Err(_) => merged.record_error(root, "scan worker panicked"),
+                }
+            }
+        });
+
+        self.progress.report(&progress_of(&merged));
+
+        Ok(merged)
+    }
+
     /// Open a directory for streaming, respecting cycle and depth limits.
     fn descend(
         &self,
@@ -1082,6 +1202,80 @@ mod tests {
         assert!(stats.scanned_bytes >= 6);
         assert_eq!(stats.matched_bytes, scanned.total_size());
         assert!(stats.reclaimable_ratio() > 0.0);
+
+        fs::remove_dir_all(&base).expect("cleanup");
+    }
+
+    #[test]
+    fn parallel_scan_matches_sequential_results() {
+        let base = workspace("parallel");
+        for index in 0..10 {
+            write(
+                &base
+                    .join(format!("dir-{index}"))
+                    .join("nested")
+                    .join("session.tmp"),
+                b"x",
+            );
+            write(&base.join(format!("dir-{index}")).join("notes.txt"), b"x");
+        }
+
+        let scanner = scanner(ScanConfig::default());
+        let sequential = scanner.scan(&base).expect("sequential");
+        let parallel = scanner.scan_parallel(&base, 4).expect("parallel");
+
+        let mut sequential_paths: Vec<_> = sequential
+            .items()
+            .iter()
+            .map(|item| item.path().to_path_buf())
+            .collect();
+        let mut parallel_paths: Vec<_> = parallel
+            .items()
+            .iter()
+            .map(|item| item.path().to_path_buf())
+            .collect();
+        sequential_paths.sort();
+        parallel_paths.sort();
+
+        assert_eq!(sequential_paths, parallel_paths);
+        assert_eq!(parallel.errors().len(), 0);
+        assert!(!parallel.is_cancelled());
+
+        fs::remove_dir_all(&base).expect("cleanup");
+    }
+
+    #[test]
+    fn parallel_scan_with_one_worker_falls_back() {
+        let base = workspace("parallel-one");
+        write(&base.join("a").join("session.tmp"), b"x");
+
+        let scanner = scanner(ScanConfig::default());
+        let sequential = scanner.scan(&base).expect("sequential");
+        let parallel = scanner.scan_parallel(&base, 1).expect("parallel");
+
+        assert_eq!(parallel.junk_count(), sequential.junk_count());
+
+        fs::remove_dir_all(&base).expect("cleanup");
+    }
+
+    #[test]
+    fn parallel_scan_respects_max_depth() {
+        let base = workspace("parallel-depth");
+        write(&base.join("a").join("b").join("c").join("deep.tmp"), b"x");
+
+        let config = ScanConfig {
+            max_depth: 1,
+            ..ScanConfig::default()
+        };
+        let scanned = scanner(config).scan_parallel(&base, 4).expect("parallel");
+
+        assert!(
+            !scanned
+                .items()
+                .iter()
+                .any(|item| item.path().ends_with("deep.tmp")),
+            "depth limits apply to worker scans"
+        );
 
         fs::remove_dir_all(&base).expect("cleanup");
     }
