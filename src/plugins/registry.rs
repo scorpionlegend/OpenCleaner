@@ -94,6 +94,7 @@ impl PluginRegistry {
     ///
     /// Returns one `(id, result)` pair per attempted plugin. A failure marks
     /// the plugin as [`PluginState::Failed`] and does not stop the others.
+    /// Panics from a misbehaving plugin are caught and reported as errors.
     pub fn initialize_all(&mut self) -> Vec<(String, Result<(), Error>)> {
         let mut results = Vec::new();
 
@@ -102,7 +103,15 @@ impl PluginRegistry {
                 continue;
             }
 
-            let result = registered.plugin.initialize();
+            let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                registered.plugin.initialize()
+            }))
+            .unwrap_or_else(|_| {
+                Err(Error::Plugin(format!(
+                    "plugin `{id}` panicked during initialization"
+                )))
+            });
+
             registered.state = if result.is_ok() {
                 PluginState::Initialized
             } else {
@@ -117,7 +126,8 @@ impl PluginRegistry {
     /// Clean up every initialized plugin, in reverse ID order.
     ///
     /// Returns one `(id, result)` pair per attempted plugin. Cleaned plugins
-    /// return to [`PluginState::Registered`].
+    /// return to [`PluginState::Registered`]. Panics from a misbehaving plugin
+    /// are caught and reported as errors.
     pub fn cleanup_all(&mut self) -> Vec<(String, Result<(), Error>)> {
         let mut results = Vec::new();
 
@@ -126,7 +136,15 @@ impl PluginRegistry {
                 continue;
             }
 
-            let result = registered.plugin.cleanup();
+            let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                registered.plugin.cleanup()
+            }))
+            .unwrap_or_else(|_| {
+                Err(Error::Plugin(format!(
+                    "plugin `{id}` panicked during cleanup"
+                )))
+            });
+
             registered.state = PluginState::Registered;
             results.push((id.clone(), result));
         }
@@ -455,6 +473,49 @@ mod tests {
         assert_eq!(PluginState::Registered.label(), "registered");
         assert_eq!(PluginState::Initialized.label(), "initialized");
         assert_eq!(PluginState::Failed.label(), "failed");
+    }
+
+    /// A plugin that panics in every lifecycle callback.
+    struct PanickingPlugin {
+        metadata: PluginMetadata,
+    }
+
+    impl NativePlugin for PanickingPlugin {
+        fn metadata(&self) -> &PluginMetadata {
+            &self.metadata
+        }
+
+        fn initialize(&mut self) -> Result<(), Error> {
+            panic!("plugin bug during init")
+        }
+
+        fn cleanup(&mut self) -> Result<(), Error> {
+            panic!("plugin bug during cleanup")
+        }
+
+        fn handle_operation(&self, _operation: PluginOperation) -> Result<(), Error> {
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn panicking_plugins_are_isolated() {
+        let metadata = TestPlugin::new("boom").metadata;
+        let mut registry = registry_with(vec![
+            Box::new(PanickingPlugin { metadata }),
+            Box::new(TestPlugin::new("ok")),
+        ]);
+
+        let results = registry.initialize_all();
+
+        assert_eq!(results.len(), 2);
+        assert!(results[0].1.is_err());
+        assert!(
+            matches!(&results[0].1, Err(Error::Plugin(message)) if message.contains("panicked"))
+        );
+        assert!(results[1].1.is_ok());
+        assert_eq!(registry.state("boom"), Some(PluginState::Failed));
+        assert_eq!(registry.state("ok"), Some(PluginState::Initialized));
     }
 
     #[test]

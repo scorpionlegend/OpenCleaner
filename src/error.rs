@@ -73,6 +73,11 @@ impl Error {
         matches!(self, Error::Cancelled)
     }
 
+    /// Whether this error originates from the plugin subsystem.
+    pub fn is_plugin(&self) -> bool {
+        matches!(self, Error::Plugin(_))
+    }
+
     /// The path associated with this error, when known.
     pub fn path(&self) -> Option<&Path> {
         match self {
@@ -252,5 +257,14 @@ mod tests {
     fn cancelled_error_is_detected() {
         assert!(Error::Cancelled.is_cancelled());
         assert!(!Error::Config("x".to_string()).is_cancelled());
+    }
+
+    #[test]
+    fn plugin_errors_are_detected() {
+        let plugin = Error::Plugin("load failed".to_string());
+
+        assert!(plugin.is_plugin());
+        assert!(!plugin.is_io());
+        assert!(!Error::Cancelled.is_plugin());
     }
 }
