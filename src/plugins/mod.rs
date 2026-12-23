@@ -17,7 +17,9 @@ use crate::error::Error;
 use std::path::PathBuf;
 
 pub use api::{PluginApiVersion, PluginFactory};
-pub use loader::PluginLoader;
+pub use loader::{
+    PluginLoader, PluginProvider, StaticPlugins, is_plugin_library, library_extension,
+};
 pub use registry::PluginRegistry;
 
 /// Metadata describing a native plugin.
