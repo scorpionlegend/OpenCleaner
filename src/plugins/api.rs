@@ -1,14 +1,30 @@
 //! Plugin API types and traits.
 //!
-//! The API surface is versioned through [`PluginApiVersion`]; plugins are
-//! accepted only when their major version matches the host's.
+//! # Versioning policy
+//!
+//! Three versions are tracked independently:
+//!
+//! - **Crate version** (`opencleaner` on crates.io): Semantic Versioning for
+//!   the Rust API. `0.x` may break between minor releases; `1.0.0` onward
+//!   guarantees SemVer.
+//! - **Plugin API version** ([`PluginApiVersion`]): capabilities offered to
+//!   plugins. Additions bump the minor; breaking changes bump the major.
+//!   A plugin runs when its major matches the host's and its minor is not
+//!   newer than the host's (see [`PluginApiVersion::check`]).
+//! - **Plugin ABI version** ([`crate::plugins::abi::ABI_VERSION`]): the binary
+//!   layout of the C descriptor. Any layout change bumps it, and libraries
+//!   with a different ABI version are rejected at load time.
+//!
+//! Deprecations stay usable for at least one minor release before removal.
 
 use super::PluginMetadata;
 use crate::error::Result;
 use std::path::{Path, PathBuf};
 
 /// Version of the plugin API.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+///
+/// Ordered by major, then minor.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 pub struct PluginApiVersion {
     /// Major version
     pub major: u32,
@@ -64,6 +80,12 @@ impl PluginApiVersion {
 impl Default for PluginApiVersion {
     fn default() -> Self {
         PluginApiVersion::CURRENT
+    }
+}
+
+impl std::fmt::Display for PluginApiVersion {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "{}.{}", self.major, self.minor)
     }
 }
 
@@ -272,6 +294,36 @@ mod tests {
 
         assert!(report.compatible);
         assert_eq!(report.host_api, PluginApiVersion::CURRENT);
+    }
+
+    #[test]
+    fn versions_display_and_order() {
+        let older = PluginApiVersion { major: 1, minor: 2 };
+        let newer = PluginApiVersion { major: 1, minor: 3 };
+        let next_major = PluginApiVersion { major: 2, minor: 0 };
+
+        assert_eq!(older.to_string(), "1.2");
+        assert!(older < newer);
+        assert!(newer < next_major);
+        assert_eq!(
+            [next_major, older, newer].iter().min(),
+            Some(&older),
+            "ordering is by major, then minor"
+        );
+    }
+
+    #[test]
+    fn crate_version_constants_are_single_sourced() {
+        assert_eq!(crate::plugin_version::CURRENT, PluginApiVersion::CURRENT);
+        assert_eq!(
+            crate::plugin_version::MAX_SUPPORTED_MAJOR,
+            PluginApiVersion::CURRENT.major
+        );
+        assert_eq!(
+            crate::plugins::abi::ABI_VERSION,
+            PluginApiVersion::CURRENT.major,
+            "ABI v1 pairs with API major 1"
+        );
     }
 
     #[test]

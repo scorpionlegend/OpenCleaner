@@ -89,11 +89,16 @@ pub const MSRV: &str = "1.85";
 pub const VERSION: &str = env!("CARGO_PKG_VERSION");
 
 /// Plugin API version
+///
+/// Single source of truth for the version constants; see
+/// [`crate::plugins::api::PluginApiVersion`] for the versioning policy.
 pub mod plugin_version {
-    /// Current plugin API version
-    pub const CURRENT: u32 = 1;
-    /// Maximum supported plugin API version (for backward compatibility)
-    pub const MAX_SUPPORTED: u32 = 2;
+    pub use crate::plugins::api::PluginApiVersion;
+
+    /// Current plugin API version.
+    pub const CURRENT: PluginApiVersion = PluginApiVersion::CURRENT;
+    /// Highest major API version this host accepts.
+    pub const MAX_SUPPORTED_MAJOR: u32 = PluginApiVersion::CURRENT.major;
 }
 
 /// Module declarations
