@@ -50,17 +50,17 @@
 //!
 //! ```text
 //! opencleaner
-//! Ã¢â€Å“Ã¢â€â‚¬Ã¢â€â‚¬ config       configuration types, defaults and validation
-//! Ã¢â€Å“Ã¢â€â‚¬Ã¢â€â‚¬ detection    consolidated detector producing categorized detections
-//! Ã¢â€Å“Ã¢â€â‚¬Ã¢â€â‚¬ diagnostics  logging/diagnostics records, sinks and the diag! macro
-//! Ã¢â€Å“Ã¢â€â‚¬Ã¢â€â‚¬ engine       engine state, builder and runtime configuration
-//! Ã¢â€Å“Ã¢â€â‚¬Ã¢â€â‚¬ error        error type, Result alias and I/O context helper
-//! Ã¢â€Å“Ã¢â€â‚¬Ã¢â€â‚¬ exclusion    exclusion rules (substring, component, extension, glob)
-//! Ã¢â€Å“Ã¢â€â‚¬Ã¢â€â‚¬ model        shared data structures (junk items, scan and clean results)
-//! Ã¢â€Å“Ã¢â€â‚¬Ã¢â€â‚¬ platform     OS abstraction: windows, linux, macos
-//! Ã¢â€Å“Ã¢â€â‚¬Ã¢â€â‚¬ plugins      native plugin API, loader and registry
-//! Ã¢â€Å“Ã¢â€â‚¬Ã¢â€â‚¬ rules        junk detection rules and file metadata
-//! Ã¢â€â€Ã¢â€â‚¬Ã¢â€â‚¬ scanner      recursive filesystem scanning
+//! ÃƒÂ¢Ã¢â‚¬ÂÃ…â€œÃƒÂ¢Ã¢â‚¬ÂÃ¢â€šÂ¬ÃƒÂ¢Ã¢â‚¬ÂÃ¢â€šÂ¬ config       configuration types, defaults and validation
+//! ÃƒÂ¢Ã¢â‚¬ÂÃ…â€œÃƒÂ¢Ã¢â‚¬ÂÃ¢â€šÂ¬ÃƒÂ¢Ã¢â‚¬ÂÃ¢â€šÂ¬ detection    consolidated detector producing categorized detections
+//! ÃƒÂ¢Ã¢â‚¬ÂÃ…â€œÃƒÂ¢Ã¢â‚¬ÂÃ¢â€šÂ¬ÃƒÂ¢Ã¢â‚¬ÂÃ¢â€šÂ¬ diagnostics  logging/diagnostics records, sinks and the diag! macro
+//! ÃƒÂ¢Ã¢â‚¬ÂÃ…â€œÃƒÂ¢Ã¢â‚¬ÂÃ¢â€šÂ¬ÃƒÂ¢Ã¢â‚¬ÂÃ¢â€šÂ¬ engine       engine state, builder and runtime configuration
+//! ÃƒÂ¢Ã¢â‚¬ÂÃ…â€œÃƒÂ¢Ã¢â‚¬ÂÃ¢â€šÂ¬ÃƒÂ¢Ã¢â‚¬ÂÃ¢â€šÂ¬ error        error type, Result alias and I/O context helper
+//! ÃƒÂ¢Ã¢â‚¬ÂÃ…â€œÃƒÂ¢Ã¢â‚¬ÂÃ¢â€šÂ¬ÃƒÂ¢Ã¢â‚¬ÂÃ¢â€šÂ¬ exclusion    exclusion rules (substring, component, extension, glob)
+//! ÃƒÂ¢Ã¢â‚¬ÂÃ…â€œÃƒÂ¢Ã¢â‚¬ÂÃ¢â€šÂ¬ÃƒÂ¢Ã¢â‚¬ÂÃ¢â€šÂ¬ model        shared data structures (junk items, scan and clean results)
+//! ÃƒÂ¢Ã¢â‚¬ÂÃ…â€œÃƒÂ¢Ã¢â‚¬ÂÃ¢â€šÂ¬ÃƒÂ¢Ã¢â‚¬ÂÃ¢â€šÂ¬ platform     OS abstraction: windows, linux, macos
+//! ÃƒÂ¢Ã¢â‚¬ÂÃ…â€œÃƒÂ¢Ã¢â‚¬ÂÃ¢â€šÂ¬ÃƒÂ¢Ã¢â‚¬ÂÃ¢â€šÂ¬ plugins      native plugin API, loader and registry
+//! ÃƒÂ¢Ã¢â‚¬ÂÃ…â€œÃƒÂ¢Ã¢â‚¬ÂÃ¢â€šÂ¬ÃƒÂ¢Ã¢â‚¬ÂÃ¢â€šÂ¬ rules        junk detection rules and file metadata
+//! ÃƒÂ¢Ã¢â‚¬ÂÃ¢â‚¬ÂÃƒÂ¢Ã¢â‚¬ÂÃ¢â€šÂ¬ÃƒÂ¢Ã¢â‚¬ÂÃ¢â€šÂ¬ scanner      recursive filesystem scanning
 //! ```
 //!
 //! # Stability
@@ -102,6 +102,7 @@ pub mod plugin_version {
 }
 
 /// Module declarations
+pub mod app_cache;
 pub mod browser;
 pub mod cleaning;
 pub mod config;
@@ -116,6 +117,7 @@ pub mod plugins;
 pub mod rules;
 pub mod scanner;
 
+pub use app_cache::*;
 pub use browser::*;
 pub use cleaning::*;
 pub use config::*;
