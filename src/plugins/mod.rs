@@ -9,6 +9,7 @@
 //! Native plugins execute in-process and are **not sandboxed**, so
 //! appropriate trust controls and validation are required.
 
+pub mod abi;
 pub mod api;
 pub mod loader;
 pub mod registry;
@@ -18,7 +19,7 @@ use std::path::PathBuf;
 
 pub use api::{PluginApiVersion, PluginFactory};
 pub use loader::{
-    PluginLoader, PluginProvider, StaticPlugins, is_plugin_library, library_extension,
+    LoadedPlugin, PluginLoader, PluginProvider, StaticPlugins, is_plugin_library, library_extension,
 };
 pub use registry::PluginRegistry;
 
