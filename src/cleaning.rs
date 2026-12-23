@@ -8,7 +8,7 @@
 //! Nothing in this module deletes anything.
 
 use crate::error::Error;
-use crate::model::JunkItem;
+use crate::model::{CleanedItem, CleaningFailure, CleaningReport, JunkItem};
 use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 
@@ -326,6 +326,76 @@ impl CleaningPlan {
     pub fn total_size(&self) -> u64 {
         self.operations.iter().map(|operation| operation.size).sum()
     }
+
+    /// Execute the plan for real.
+    ///
+    /// Every target is re-validated immediately before removal. Directories
+    /// are removed only when empty: unplanned contents are never deleted
+    /// recursively. Symbolic links are removed themselves, never their
+    /// targets.
+    pub fn execute(&self) -> CleaningReport {
+        self.run(false)
+    }
+
+    /// Simulate execution: the report describes what would be removed.
+    ///
+    /// The filesystem is not touched.
+    pub fn preview(&self) -> CleaningReport {
+        self.run(true)
+    }
+
+    fn run(&self, dry_run: bool) -> CleaningReport {
+        let mut report = CleaningReport::new(dry_run);
+        report.record_skipped(u64::try_from(self.skipped.len()).unwrap_or(u64::MAX));
+
+        for operation in &self.operations {
+            if dry_run {
+                report.push_removed(CleanedItem {
+                    path: operation.path.clone(),
+                    size: operation.size,
+                });
+                continue;
+            }
+
+            // Re-validate just before touching the filesystem.
+            if crate::platform::is_protected_path(&operation.path) {
+                report.push_failure(CleaningFailure {
+                    path: operation.path.clone(),
+                    reason: "protected path".to_string(),
+                });
+                continue;
+            }
+
+            let Ok(metadata) = operation.path.symlink_metadata() else {
+                report.push_failure(CleaningFailure {
+                    path: operation.path.clone(),
+                    reason: "no longer accessible".to_string(),
+                });
+                continue;
+            };
+
+            // `symlink_metadata` describes the link itself, so removing a
+            // symlink is safe: only the link is deleted.
+            let result = if metadata.is_dir() {
+                std::fs::remove_dir(&operation.path)
+            } else {
+                std::fs::remove_file(&operation.path)
+            };
+
+            match result {
+                Ok(()) => report.push_removed(CleanedItem {
+                    path: operation.path.clone(),
+                    size: operation.size,
+                }),
+                Err(error) => report.push_failure(CleaningFailure {
+                    path: operation.path.clone(),
+                    reason: error.to_string(),
+                }),
+            }
+        }
+
+        report
+    }
 }
 
 /// Number of components in a path.
@@ -609,5 +679,128 @@ mod tests {
 
         assert!(plan.is_empty(), "approval never bypasses safety checks");
         assert_eq!(plan.skipped()[0].reason, "protected path");
+    }
+
+    fn approved_plan(paths: &[&PathBuf]) -> CleaningPlan {
+        let items: Vec<JunkItem> = paths.iter().map(|path| item(*path)).collect();
+        let mut approvals = Approvals::new();
+        approvals.approve_items(&items);
+        CleaningPlan::plan(&items, &approvals).expect("plan")
+    }
+
+    #[test]
+    fn execution_removes_planned_files() {
+        let base = workspace("execute");
+        let file = base.join("a.tmp");
+        std::fs::write(&file, b"12345").expect("write");
+
+        let report = approved_plan(&[&file]).execute();
+
+        assert!(!file.exists());
+        assert!(!report.is_dry_run());
+        assert_eq!(report.items_removed(), 1);
+        assert_eq!(report.space_freed(), 5);
+        assert_eq!(report.failures().len(), 0);
+
+        std::fs::remove_dir_all(&base).expect("cleanup");
+    }
+
+    #[test]
+    fn preview_does_not_touch_the_filesystem() {
+        let base = workspace("preview");
+        let file = base.join("a.tmp");
+        std::fs::write(&file, b"12345").expect("write");
+
+        let report = approved_plan(&[&file]).preview();
+
+        assert!(file.exists(), "preview must not delete anything");
+        assert!(report.is_dry_run());
+        assert_eq!(report.items_removed(), 1);
+        assert_eq!(report.space_freed(), 5);
+
+        std::fs::remove_dir_all(&base).expect("cleanup");
+    }
+
+    #[test]
+    fn empty_directories_are_removed() {
+        let base = workspace("execute-dir");
+        let dir = base.join("empty-cache");
+        std::fs::create_dir_all(&dir).expect("create dir");
+
+        let report = approved_plan(&[&dir]).execute();
+
+        assert!(!dir.exists());
+        assert_eq!(report.items_removed(), 1);
+
+        std::fs::remove_dir_all(&base).expect("cleanup");
+    }
+
+    #[test]
+    fn non_empty_directories_are_preserved() {
+        let base = workspace("execute-nonempty");
+        let dir = base.join("cache-dir");
+        std::fs::create_dir_all(&dir).expect("create dir");
+        let unplanned = dir.join("unplanned.txt");
+        std::fs::write(&unplanned, b"keep").expect("write");
+
+        let report = approved_plan(&[&dir]).execute();
+
+        assert!(dir.exists(), "the directory is not empty");
+        assert!(unplanned.exists(), "unplanned contents are never deleted");
+        assert_eq!(report.items_removed(), 0);
+        assert_eq!(report.failures().len(), 1);
+        assert_eq!(report.failures()[0].path, dir);
+
+        std::fs::remove_dir_all(&base).expect("cleanup");
+    }
+
+    #[test]
+    fn nested_contents_are_removed_before_their_directory() {
+        let base = workspace("nested-exec");
+        let dir = base.join("cache-dir");
+        let file = dir.join("nested.tmp");
+        std::fs::create_dir_all(&dir).expect("create dir");
+        std::fs::write(&file, b"x").expect("write");
+
+        let report = approved_plan(&[&dir, &file]).execute();
+
+        assert!(!file.exists());
+        assert!(!dir.exists(), "contents are removed before the directory");
+        assert_eq!(report.items_removed(), 2);
+        assert_eq!(report.failures().len(), 0);
+
+        std::fs::remove_dir_all(&base).expect("cleanup");
+    }
+
+    #[test]
+    fn vanished_targets_are_reported_as_failures() {
+        let base = workspace("vanish");
+        let file = base.join("gone.tmp");
+        std::fs::write(&file, b"x").expect("write");
+        let plan = approved_plan(&[&file]);
+
+        std::fs::remove_file(&file).expect("remove before execution");
+        let report = plan.execute();
+
+        assert_eq!(report.items_removed(), 0);
+        assert_eq!(report.failures().len(), 1);
+        assert_eq!(report.failures()[0].path, file);
+
+        std::fs::remove_dir_all(&base).expect("cleanup");
+    }
+
+    #[test]
+    fn skipped_candidates_are_counted_in_the_report() {
+        let base = workspace("skipped-count");
+        let file = base.join("a.tmp");
+        std::fs::write(&file, b"x").expect("write");
+
+        let plan = CleaningPlan::plan(&[item(&file)], &Approvals::new()).expect("plan");
+        let report = plan.execute();
+
+        assert_eq!(report.skipped(), 1);
+        assert!(file.exists());
+
+        std::fs::remove_dir_all(&base).expect("cleanup");
     }
 }
