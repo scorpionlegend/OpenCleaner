@@ -333,6 +333,47 @@ unsafe fn read_c_string(pointer: *const c_char, field: &str) -> Result<String, E
         .map_err(|_| Error::Plugin(format!("plugin {field} is not valid UTF-8")))
 }
 
+/// A plugin found on disk.
+#[derive(Debug, Clone)]
+pub struct DiscoveredPlugin {
+    /// Path of the plugin library.
+    pub path: PathBuf,
+    /// Metadata reported by the plugin.
+    pub metadata: PluginMetadata,
+}
+
+/// Outcome of a discovery pass.
+///
+/// Invalid libraries do not abort discovery: they are reported in
+/// [`DiscoveryOutcome::errors`].
+#[derive(Debug, Default)]
+pub struct DiscoveryOutcome {
+    plugins: Vec<DiscoveredPlugin>,
+    errors: Vec<(PathBuf, Error)>,
+}
+
+impl DiscoveryOutcome {
+    /// The discovered plugins, in path order.
+    pub fn plugins(&self) -> &[DiscoveredPlugin] {
+        &self.plugins
+    }
+
+    /// Libraries that could not be inspected, with their errors.
+    pub fn errors(&self) -> &[(PathBuf, Error)] {
+        &self.errors
+    }
+
+    /// Number of discovered plugins.
+    pub fn len(&self) -> usize {
+        self.plugins.len()
+    }
+
+    /// Whether no plugin was discovered.
+    pub fn is_empty(&self) -> bool {
+        self.plugins.is_empty()
+    }
+}
+
 /// Loads native plugins.
 pub struct PluginLoader;
 
@@ -407,6 +448,58 @@ impl PluginLoader {
         libraries.sort();
 
         Ok(libraries)
+    }
+
+    /// Inspect a plugin library and return its metadata.
+    ///
+    /// The library is loaded, inspected and unloaded again: its `cleanup` and
+    /// `release` callbacks run when it is dropped.
+    ///
+    /// # Errors
+    ///
+    /// See [`PluginLoader::load`].
+    pub fn inspect(path: &Path) -> Result<PluginMetadata, Error> {
+        let plugin = Self::load(path)?;
+        Ok(plugin.metadata().clone())
+    }
+
+    /// Discover plugins in `directory`.
+    ///
+    /// Every plugin library is inspected; failures are collected instead of
+    /// aborting the pass.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`Error::Filesystem`] when the directory cannot be read.
+    pub fn discover(directory: &Path) -> Result<DiscoveryOutcome, Error> {
+        let mut outcome = DiscoveryOutcome::default();
+
+        for library in Self::discover_libraries(directory)? {
+            match Self::inspect(&library) {
+                Ok(metadata) => outcome.plugins.push(DiscoveredPlugin {
+                    path: library,
+                    metadata,
+                }),
+                Err(error) => outcome.errors.push((library, error)),
+            }
+        }
+
+        Ok(outcome)
+    }
+
+    /// The standard plugin directory for this platform.
+    pub fn default_plugin_dir() -> PathBuf {
+        use crate::plugins::api::{DefaultDiscovery, PluginDiscovery};
+        DefaultDiscovery::standard_plugin_dir()
+    }
+
+    /// Discover plugins in the standard plugin directory.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`Error::Filesystem`] when the directory cannot be read.
+    pub fn discover_default() -> Result<DiscoveryOutcome, Error> {
+        Self::discover(&Self::default_plugin_dir())
     }
 
     /// Validate plugin metadata before loading.
@@ -841,5 +934,53 @@ mod tests {
         assert!(matches!(PluginLoader::load(&fake), Err(Error::Plugin(_))));
 
         std::fs::remove_dir_all(&base).expect("cleanup");
+    }
+
+    // ---- Discovery ---------------------------------------------------------
+
+    #[test]
+    fn discovery_reports_invalid_libraries_without_aborting() {
+        let base = workspace("discovery");
+        let extension = library_extension();
+        std::fs::write(base.join(format!("broken.{extension}")), b"not a library").expect("write");
+
+        let outcome = PluginLoader::discover(&base).expect("discovery runs");
+
+        assert!(outcome.is_empty());
+        assert_eq!(outcome.len(), 0);
+        assert_eq!(outcome.errors().len(), 1);
+        assert!(
+            outcome.errors()[0]
+                .0
+                .ends_with(format!("broken.{extension}"))
+        );
+
+        std::fs::remove_dir_all(&base).expect("cleanup");
+    }
+
+    #[test]
+    fn discovery_requires_a_readable_directory() {
+        let missing = std::env::temp_dir().join("opencleaner-missing-discovery-dir");
+
+        assert!(PluginLoader::discover(&missing).is_err());
+    }
+
+    #[test]
+    fn inspect_rejects_invalid_libraries() {
+        let base = workspace("inspect");
+        let fake = base.join(format!("fake.{}", library_extension()));
+        std::fs::write(&fake, b"not a library").expect("write");
+
+        assert!(PluginLoader::inspect(&fake).is_err());
+
+        std::fs::remove_dir_all(&base).expect("cleanup");
+    }
+
+    #[test]
+    fn default_plugin_directory_is_platform_specific() {
+        let dir = PluginLoader::default_plugin_dir();
+
+        assert!(!dir.as_os_str().is_empty());
+        assert!(dir.ends_with("plugins"));
     }
 }
