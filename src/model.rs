@@ -72,6 +72,7 @@ pub struct JunkItem {
     confidence: DetectionConfidence,
     reason: String,
     size: u64,
+    metadata: Option<FileMetadata>,
 }
 
 impl JunkItem {
@@ -88,6 +89,7 @@ impl JunkItem {
             confidence,
             reason: reason.into(),
             size: 0,
+            metadata: None,
         }
     }
 
@@ -95,6 +97,16 @@ impl JunkItem {
     #[must_use]
     pub fn with_size(mut self, size: u64) -> Self {
         self.size = size;
+        self
+    }
+
+    /// Attach already-collected metadata to the item.
+    ///
+    /// This avoids re-reading the filesystem when the scanner already has the
+    /// metadata.
+    #[must_use]
+    pub fn with_metadata(mut self, metadata: FileMetadata) -> Self {
+        self.metadata = Some(metadata);
         self
     }
 
@@ -123,13 +135,24 @@ impl JunkItem {
         self.size
     }
 
-    /// The item's file metadata, when it can be read.
+    /// The item's file metadata.
+    ///
+    /// Returns the metadata attached during scanning when available, and
+    /// otherwise reads it from disk.
     ///
     /// # Errors
     ///
-    /// Returns an error if the metadata cannot be read.
+    /// Returns an error if the metadata is not cached and cannot be read.
     pub fn metadata(&self) -> crate::error::Result<FileMetadata> {
-        FileMetadata::from_path(&self.path)
+        match &self.metadata {
+            Some(metadata) => Ok(metadata.clone()),
+            None => FileMetadata::from_path(&self.path),
+        }
+    }
+
+    /// Whether metadata is already attached to this item.
+    pub fn has_metadata(&self) -> bool {
+        self.metadata.is_some()
     }
 }
 
@@ -390,5 +413,37 @@ mod tests {
                 bytes: 0
             }
         );
+    }
+
+    #[test]
+    fn junk_item_caches_metadata() {
+        let missing = PathBuf::from("/definitely/missing/opencleaner");
+        let item = JunkItem::new(
+            &missing,
+            JunkCategory::Other,
+            DetectionConfidence::Low,
+            "test",
+        );
+        assert!(!item.has_metadata());
+        assert!(
+            item.metadata().is_err(),
+            "uncached metadata of a missing path fails"
+        );
+
+        let base = std::env::temp_dir().join(format!("opencleaner-model-{}", std::process::id()));
+        std::fs::create_dir_all(&base).expect("create dir");
+        let file = base.join("cached.txt");
+        std::fs::write(&file, b"x").expect("write");
+        let metadata = FileMetadata::from_path(&file).expect("metadata");
+
+        let cached = JunkItem::new(&file, JunkCategory::Other, DetectionConfidence::Low, "test")
+            .with_metadata(metadata);
+        assert!(cached.has_metadata());
+
+        std::fs::remove_file(&file).expect("remove file");
+        // The cached metadata stays available after the file is gone.
+        assert!(cached.metadata().is_ok());
+
+        std::fs::remove_dir(&base).expect("cleanup");
     }
 }

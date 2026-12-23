@@ -280,7 +280,11 @@ impl Scanner {
 
             // Directories can be junk too (e.g. a stale `Temp` folder).
             if let Some(detection) = self.detector.detect_metadata(&metadata) {
-                result.push(detection.to_junk_item(&path, metadata.size));
+                result.push(
+                    detection
+                        .to_junk_item(&path, metadata.size)
+                        .with_metadata(metadata.clone()),
+                );
             }
 
             // Cycle protection when following links.
@@ -373,7 +377,11 @@ impl Scanner {
         }
 
         if let Some(detection) = self.detector.detect_metadata(metadata) {
-            result.push(detection.to_junk_item(path, metadata.size));
+            result.push(
+                detection
+                    .to_junk_item(path, metadata.size)
+                    .with_metadata(metadata.clone()),
+            );
         }
     }
 
@@ -894,5 +902,24 @@ mod tests {
     #[test]
     fn default_token_is_not_cancelled() {
         assert!(!CancellationToken::default().is_cancelled());
+    }
+
+    #[test]
+    fn scanned_items_carry_metadata() {
+        let base = workspace("metadata");
+        write(&base.join("session.tmp"), b"12345");
+
+        let scanned = scanner(ScanConfig::default()).scan(&base).expect("scan");
+        let item = scanned
+            .items()
+            .iter()
+            .find(|item| item.path().ends_with("session.tmp"))
+            .expect("item");
+
+        assert!(item.has_metadata(), "scanner attaches what it already read");
+        let metadata = item.metadata().expect("metadata");
+        assert_eq!(metadata.size, 5);
+
+        fs::remove_dir_all(&base).expect("cleanup");
     }
 }

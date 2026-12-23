@@ -936,6 +936,19 @@ impl FileMetadata {
         })
     }
 
+    /// Read metadata for many paths.
+    ///
+    /// Each result is independent: a failure for one path does not stop
+    /// collection, and results keep the input order.
+    pub fn collect(
+        paths: impl IntoIterator<Item = impl AsRef<std::path::Path>>,
+    ) -> Vec<crate::error::Result<Self>> {
+        paths
+            .into_iter()
+            .map(|path| Self::from_path(path.as_ref()))
+            .collect()
+    }
+
     /// Lowercased file extension, if any.
     pub fn extension(&self) -> Option<String> {
         self.path
@@ -1248,6 +1261,23 @@ mod tests {
 
         assert!(error.is_io());
         assert_eq!(error.path(), Some(path.as_path()));
+    }
+
+    #[test]
+    fn metadata_collection_is_independent_per_path() {
+        let base = temp_file("collect");
+        std::fs::create_dir_all(&base).expect("create dir");
+        let existing = base.join("exists.txt");
+        std::fs::write(&existing, b"data").expect("write");
+        let missing = base.join("missing.txt");
+
+        let results = FileMetadata::collect([&existing, &missing]);
+
+        assert_eq!(results.len(), 2);
+        assert_eq!(results[0].as_ref().expect("existing path").size, 4);
+        assert!(results[1].is_err(), "missing path reports its own error");
+
+        std::fs::remove_dir_all(&base).expect("cleanup");
     }
 
     #[test]
