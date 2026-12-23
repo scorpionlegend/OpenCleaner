@@ -108,6 +108,15 @@ impl std::fmt::Debug for ProgressHandle {
     }
 }
 
+/// An entry waiting on the traversal stack.
+struct QueuedEntry {
+    path: PathBuf,
+    depth: usize,
+    file_type: Option<std::fs::FileType>,
+    /// Metadata already obtained from the directory entry, if any.
+    metadata: Option<std::fs::Metadata>,
+}
+
 /// Scans directory trees for potential junk.
 ///
 /// Traversal is iterative and reads each entry's metadata once. Directory
@@ -213,11 +222,22 @@ impl Scanner {
         }
 
         let mut visited: HashSet<PathBuf> = HashSet::new();
-        let mut stack: Vec<(PathBuf, usize, Option<std::fs::FileType>)> =
-            vec![(root.to_path_buf(), 0, Some(root_metadata.file_type()))];
+        let mut stack: Vec<QueuedEntry> = vec![QueuedEntry {
+            path: root.to_path_buf(),
+            depth: 0,
+            file_type: Some(root_metadata.file_type()),
+            // The root metadata was obtained with `symlink_metadata`.
+            metadata: None,
+        }];
         let mut reported_scanned = 0u64;
 
-        while let Some((path, depth, file_type)) = stack.pop() {
+        while let Some(QueuedEntry {
+            path,
+            depth,
+            file_type,
+            metadata: cached_metadata,
+        }) = stack.pop()
+        {
             // Cooperative cancellation keeps partial results.
             if self.cancellation.is_cancelled() {
                 result.mark_cancelled();
@@ -252,12 +272,10 @@ impl Scanner {
                 }
             }
 
-            let metadata = match FileMetadata::from_path(&path) {
-                Ok(metadata) => metadata,
-                Err(error) => {
-                    result.record_error(&path, error.to_string());
-                    continue;
-                }
+            // Reuse the directory entry's metadata when available: on many
+            // platforms it comes free with the directory listing.
+            let Some(metadata) = Self::entry_metadata(&path, cached_metadata, &mut result) else {
+                continue;
             };
 
             // Do not follow symbolic links unless configured to.
@@ -326,11 +344,11 @@ impl Scanner {
         path: &Path,
         depth: usize,
         result: &mut ScanResult,
-        stack: &mut Vec<(PathBuf, usize, Option<std::fs::FileType>)>,
+        stack: &mut Vec<QueuedEntry>,
     ) {
         match std::fs::read_dir(path) {
             Ok(entries) => {
-                let mut children: Vec<(PathBuf, Option<std::fs::FileType>)> = Vec::new();
+                let mut children: Vec<QueuedEntry> = Vec::new();
                 for entry in entries {
                     if self.cancellation.is_cancelled() {
                         break;
@@ -342,19 +360,44 @@ impl Scanner {
                             {
                                 continue;
                             }
-                            // `file_type` is free on most platforms.
-                            children.push((entry.path(), entry.file_type().ok()));
+                            children.push(QueuedEntry {
+                                path: entry.path(),
+                                depth: depth + 1,
+                                // `file_type` is free on most platforms.
+                                file_type: entry.file_type().ok(),
+                                // Reused later to avoid a second lookup.
+                                metadata: entry.metadata().ok(),
+                            });
                         }
                         Err(error) => result.record_error(path, error.to_string()),
                     }
                 }
                 // Sort for deterministic order (the stack reverses it).
-                children.sort_by(|a, b| a.0.cmp(&b.0));
-                for (child, file_type) in children.into_iter().rev() {
-                    stack.push((child, depth + 1, file_type));
-                }
+                children.sort_by(|a, b| a.path.cmp(&b.path));
+                stack.extend(children.into_iter().rev());
             }
             Err(error) => result.record_error(path, error.to_string()),
+        }
+    }
+
+    /// Metadata for a queued entry, reusing directory-entry metadata when
+    /// available (it comes free with the directory listing on many platforms).
+    ///
+    /// Records a scan error and returns `None` when metadata cannot be read.
+    fn entry_metadata(
+        path: &Path,
+        cached: Option<std::fs::Metadata>,
+        result: &mut ScanResult,
+    ) -> Option<FileMetadata> {
+        match cached {
+            Some(cached) => Some(FileMetadata::from_metadata(path, &cached)),
+            None => match FileMetadata::from_path(path) {
+                Ok(metadata) => Some(metadata),
+                Err(error) => {
+                    result.record_error(path, error.to_string());
+                    None
+                }
+            },
         }
     }
 

@@ -270,6 +270,10 @@ impl Detector {
 
     /// Whether a path matches a user exclusion pattern.
     fn is_excluded(&self, path: &Path) -> bool {
+        if self.exclusions.is_empty() {
+            return false;
+        }
+
         let path = path.to_string_lossy().to_lowercase();
 
         self.exclusions

@@ -1033,9 +1033,18 @@ impl FileMetadata {
         let metadata = path
             .symlink_metadata()
             .with_fs_context("read metadata", path)?;
+
+        Ok(Self::from_metadata(path, &metadata))
+    }
+
+    /// Build metadata from an already-obtained [`std::fs::Metadata`].
+    ///
+    /// Avoids an extra filesystem call when the caller already has metadata,
+    /// for example from a directory entry.
+    pub fn from_metadata(path: &std::path::Path, metadata: &std::fs::Metadata) -> Self {
         let file_type = metadata.file_type();
 
-        Ok(FileMetadata {
+        FileMetadata {
             path: path.to_path_buf(),
             size: metadata.len(),
             modified: metadata.modified().ok(),
@@ -1045,7 +1054,7 @@ impl FileMetadata {
             is_symlink: file_type.is_symlink(),
             readonly: metadata.permissions().readonly(),
             usage_info: UsageInfo::default(),
-        })
+        }
     }
 
     /// Read metadata for many paths.
@@ -1479,6 +1488,25 @@ mod tests {
         let metadata = FileMetadata::from_path(&path).expect("metadata");
 
         assert_eq!(metadata.extension().as_deref(), Some("tmp"));
+
+        std::fs::remove_file(&path).expect("cleanup");
+    }
+
+    #[test]
+    fn metadata_can_be_built_from_existing_metadata() {
+        let path = temp_file("reuse.txt");
+        std::fs::write(&path, b"hello").expect("write");
+
+        let raw = path.symlink_metadata().expect("raw metadata");
+        let reused = FileMetadata::from_metadata(&path, &raw);
+        let read = FileMetadata::from_path(&path).expect("metadata");
+
+        assert_eq!(reused.path, read.path);
+        assert_eq!(reused.size, read.size);
+        assert_eq!(reused.is_dir, read.is_dir);
+        assert_eq!(reused.is_symlink, read.is_symlink);
+        assert_eq!(reused.readonly, read.readonly);
+        assert_eq!(reused.extension(), read.extension());
 
         std::fs::remove_file(&path).expect("cleanup");
     }

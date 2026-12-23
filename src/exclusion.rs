@@ -141,6 +141,10 @@ impl ExclusionSet {
 
     /// Whether `path` is excluded by any rule.
     pub fn is_excluded(&self, path: &Path) -> bool {
+        if self.rules.is_empty() {
+            return false;
+        }
+
         self.rules.iter().any(|rule| rule.matches(path))
     }
 
