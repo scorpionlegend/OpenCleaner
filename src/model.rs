@@ -139,6 +139,7 @@ pub struct ScanResult {
     items: Vec<JunkItem>,
     scanned_entries: u64,
     errors: Vec<(PathBuf, String)>,
+    cancelled: bool,
 }
 
 impl ScanResult {
@@ -185,6 +186,16 @@ impl ScanResult {
     /// Errors encountered during the scan.
     pub fn errors(&self) -> &[(PathBuf, String)] {
         &self.errors
+    }
+
+    /// Mark the scan as cancelled (partial results are kept).
+    pub fn mark_cancelled(&mut self) {
+        self.cancelled = true;
+    }
+
+    /// Whether the scan was cancelled before completing.
+    pub fn is_cancelled(&self) -> bool {
+        self.cancelled
     }
 
     /// Whether nothing was detected.

@@ -8,7 +8,7 @@ use crate::model::{CleaningReport, ScanResult};
 use crate::platform::{Platform, current_platform, platform_name};
 use crate::plugins::PluginRegistry;
 use crate::rules::RuleSet;
-use crate::scanner::{ProgressHandle, Scanner};
+use crate::scanner::{CancellationToken, ProgressHandle, Scanner};
 use std::path::Path;
 
 /// The main `OpenCleaner` engine.
@@ -131,7 +131,11 @@ impl Engine {
     /// Returns an error only when the root path cannot be read. Errors below
     /// the root are collected in the returned [`ScanResult`].
     pub fn scan_dir(&self, path: impl AsRef<Path>) -> Result<ScanResult, Error> {
-        self.scan_internal(path.as_ref(), ProgressHandle::disabled())
+        self.scan_internal(
+            path.as_ref(),
+            ProgressHandle::disabled(),
+            CancellationToken::new(),
+        )
     }
 
     /// Scan a directory tree and report progress to `reporter`.
@@ -147,10 +151,35 @@ impl Engine {
         path: impl AsRef<Path>,
         reporter: impl crate::scanner::ProgressReporter + 'static,
     ) -> Result<ScanResult, Error> {
-        self.scan_internal(path.as_ref(), ProgressHandle::new(reporter))
+        self.scan_internal(
+            path.as_ref(),
+            ProgressHandle::new(reporter),
+            CancellationToken::new(),
+        )
     }
 
-    fn scan_internal(&self, path: &Path, progress: ProgressHandle) -> Result<ScanResult, Error> {
+    /// Scan a directory tree that stops when `token` is cancelled.
+    ///
+    /// The returned [`ScanResult`] keeps the partial findings and reports
+    /// `is_cancelled() == true`.
+    ///
+    /// # Errors
+    ///
+    /// See [`Engine::scan_dir`].
+    pub fn scan_dir_with_cancellation(
+        &self,
+        path: impl AsRef<Path>,
+        token: CancellationToken,
+    ) -> Result<ScanResult, Error> {
+        self.scan_internal(path.as_ref(), ProgressHandle::disabled(), token)
+    }
+
+    fn scan_internal(
+        &self,
+        path: &Path,
+        progress: ProgressHandle,
+        cancellation: CancellationToken,
+    ) -> Result<ScanResult, Error> {
         crate::diag!(
             self.diagnostics,
             Level::Debug,
@@ -161,7 +190,8 @@ impl Engine {
 
         let scanner = Scanner::new(self.detector.clone(), self.config.scanning.clone())
             .with_exclusions(self.config.cleaning.exclusions.iter().cloned())
-            .with_progress_handle(progress);
+            .with_progress_handle(progress)
+            .with_cancellation(cancellation);
         let result = scanner.scan(path)?;
 
         crate::diag!(

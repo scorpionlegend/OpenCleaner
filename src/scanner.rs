@@ -18,6 +18,38 @@ use crate::rules::FileMetadata;
 use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+
+/// A cooperative cancellation handle.
+///
+/// Clones share the same flag, so any holder can cancel a running scan.
+/// A fresh token is not cancelled.
+#[derive(Debug, Clone, Default)]
+pub struct CancellationToken {
+    cancelled: Arc<AtomicBool>,
+}
+
+impl CancellationToken {
+    /// Create a token that is not cancelled.
+    pub fn new() -> Self {
+        CancellationToken::default()
+    }
+
+    /// Request cancellation. All clones observe it.
+    pub fn cancel(&self) {
+        self.cancelled.store(true, Ordering::SeqCst);
+    }
+
+    /// Whether cancellation was requested.
+    pub fn is_cancelled(&self) -> bool {
+        self.cancelled.load(Ordering::SeqCst)
+    }
+
+    /// Clear the flag so the token can be reused.
+    pub fn reset(&self) {
+        self.cancelled.store(false, Ordering::SeqCst);
+    }
+}
 
 /// Receives scan progress updates.
 ///
@@ -87,6 +119,7 @@ pub struct Scanner {
     config: ScanConfig,
     exclusions: ExclusionSet,
     progress: ProgressHandle,
+    cancellation: CancellationToken,
     /// Report every N visited entries (0 = only the final report).
     progress_interval: u64,
 }
@@ -103,7 +136,15 @@ impl Scanner {
             config,
             progress: ProgressHandle::disabled(),
             progress_interval: Scanner::DEFAULT_PROGRESS_INTERVAL,
+            cancellation: CancellationToken::new(),
         }
+    }
+
+    /// Install a cancellation token.
+    #[must_use]
+    pub fn with_cancellation(mut self, token: CancellationToken) -> Self {
+        self.cancellation = token;
+        self
     }
 
     /// Install a progress reporter.
@@ -177,6 +218,12 @@ impl Scanner {
         let mut reported_scanned = 0u64;
 
         while let Some((path, depth, file_type)) = stack.pop() {
+            // Cooperative cancellation keeps partial results.
+            if self.cancellation.is_cancelled() {
+                result.mark_cancelled();
+                break;
+            }
+
             // Progress reporting (before processing the next entry).
             let scanned = result.scanned_entries();
             if scanned != reported_scanned
@@ -281,6 +328,9 @@ impl Scanner {
             Ok(entries) => {
                 let mut children: Vec<(PathBuf, Option<std::fs::FileType>)> = Vec::new();
                 for entry in entries {
+                    if self.cancellation.is_cancelled() {
+                        break;
+                    }
                     match entry {
                         Ok(entry) => {
                             if !self.config.include_hidden
@@ -781,5 +831,68 @@ mod tests {
 
         let handle = ProgressHandle::new(|_progress: &crate::model::ScanProgress| {});
         assert!(handle.is_enabled());
+    }
+
+    #[test]
+    fn cancellation_before_scan_stops_immediately() {
+        let base = workspace("cancel-early");
+        write(&base.join("a.tmp"), b"x");
+
+        let token = CancellationToken::new();
+        token.cancel();
+
+        let scanned = scanner(ScanConfig::default())
+            .with_cancellation(token)
+            .scan(&base)
+            .expect("scan");
+
+        assert!(scanned.is_cancelled());
+        assert_eq!(scanned.junk_count(), 0);
+
+        fs::remove_dir_all(&base).expect("cleanup");
+    }
+
+    #[test]
+    fn cancellation_from_progress_callback_stops_the_scan() {
+        let base = workspace("cancel-during");
+        for index in 0..20 {
+            write(&base.join(format!("file-{index}.tmp")), b"x");
+        }
+
+        let token = CancellationToken::new();
+        let cancelling = token.clone();
+        let scanned = scanner(ScanConfig::default())
+            .with_cancellation(token)
+            .with_progress(move |_progress: &crate::model::ScanProgress| cancelling.cancel())
+            .with_progress_interval(1)
+            .scan(&base)
+            .expect("scan");
+
+        assert!(scanned.is_cancelled());
+        assert!(
+            scanned.scanned_entries() < 21,
+            "scan stopped early (visited {})",
+            scanned.scanned_entries()
+        );
+
+        fs::remove_dir_all(&base).expect("cleanup");
+    }
+
+    #[test]
+    fn token_clones_share_state() {
+        let token = CancellationToken::new();
+        let clone = token.clone();
+
+        assert!(!token.is_cancelled());
+        clone.cancel();
+        assert!(token.is_cancelled());
+
+        token.reset();
+        assert!(!clone.is_cancelled());
+    }
+
+    #[test]
+    fn default_token_is_not_cancelled() {
+        assert!(!CancellationToken::default().is_cancelled());
     }
 }
