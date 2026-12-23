@@ -1,5 +1,6 @@
 //! Engine core functionality for `OpenCleaner`.
 
+use crate::cleaning::{CleaningPlan, ExecutionOptions};
 use crate::config::{CleaningConfig, OpenCleanerConfig, ScanConfig};
 use crate::detection::Detector;
 use crate::diagnostics::{Diagnostics, Level};
@@ -209,12 +210,12 @@ impl Engine {
 
     /// Perform approved cleaning operations.
     ///
-    /// This is a stub implementation. Full cleaning functionality
-    /// will be implemented in Phase 6 - Cleaning Engine.
+    /// This is a stub implementation. Use [`Engine::clean_plan`] with a
+    /// reviewed [`CleaningPlan`] for real cleaning.
     ///
     /// # Errors
     ///
-    /// Currently never fails; will report permission and I/O errors once implemented.
+    /// Currently never fails.
     pub fn clean_approved(&self) -> Result<CleaningReport, Error> {
         // Stub: cleaning implementation will be added in Phase 6
         crate::diag!(
@@ -224,6 +225,26 @@ impl Engine {
             "cleaning requested (not implemented yet)"
         );
         Ok(CleaningReport::new(self.is_dry_run()))
+    }
+
+    /// Execute a reviewed cleaning plan according to the engine's settings.
+    ///
+    /// Honors the engine's dry-run mode: in a dry run (the default) every
+    /// target is validated but nothing is deleted.
+    pub fn clean_plan(&self, plan: &CleaningPlan) -> CleaningReport {
+        crate::diag!(
+            self.diagnostics,
+            Level::Debug,
+            "engine",
+            "executing cleaning plan (dry-run: {})",
+            self.is_dry_run()
+        );
+
+        let options = ExecutionOptions {
+            dry_run: self.is_dry_run(),
+            ..ExecutionOptions::default()
+        };
+        plan.execute_with(&options)
     }
 
     /// Get the active configuration.
@@ -717,6 +738,44 @@ mod tests {
         assert!(report.is_dry_run(), "report must reflect dry-run default");
         assert_eq!(report.items_removed(), 0);
         assert_eq!(report.space_freed(), 0);
+
+        std::fs::remove_dir_all(&base).expect("cleanup");
+    }
+
+    #[test]
+    fn clean_plan_respects_dry_run_configuration() {
+        use crate::cleaning::{Approvals, CleaningPlan};
+        use crate::model::{DetectionConfidence, JunkCategory, JunkItem};
+
+        let base = std::env::temp_dir().join(format!("opencleaner-plan-{}", std::process::id()));
+        std::fs::create_dir_all(&base).expect("create dir");
+        let file = base.join("session.tmp");
+        std::fs::write(&file, b"12345").expect("write");
+
+        let items = [JunkItem::new(
+            &file,
+            JunkCategory::Temporary,
+            DetectionConfidence::High,
+            "test",
+        )];
+        let mut approvals = Approvals::new();
+        approvals.approve(&file);
+        let plan = CleaningPlan::plan(&items, &approvals).expect("plan");
+
+        // Dry-run is the default: nothing is deleted.
+        let engine = Engine::with_defaults().expect("engine initializes");
+        let report = engine.clean_plan(&plan);
+        assert!(report.is_dry_run());
+        assert!(file.exists());
+        assert_eq!(report.items_removed(), 1, "would remove");
+
+        // Opting out of dry-run performs the removal.
+        let mut engine = Engine::with_defaults().expect("engine initializes");
+        engine.set_dry_run(false);
+        let report = engine.clean_plan(&plan);
+        assert!(!report.is_dry_run());
+        assert!(!file.exists());
+        assert_eq!(report.items_removed(), 1);
 
         std::fs::remove_dir_all(&base).expect("cleanup");
     }

@@ -466,14 +466,6 @@ impl CleaningPlan {
         report.record_skipped(u64::try_from(self.skipped.len()).unwrap_or(u64::MAX));
 
         for (index, operation) in self.operations.iter().enumerate() {
-            if options.dry_run {
-                report.push_removed(CleanedItem {
-                    path: operation.path.clone(),
-                    size: operation.size,
-                });
-                continue;
-            }
-
             match Self::attempt_removal(operation, options) {
                 Ok(()) => report.push_removed(CleanedItem {
                     path: operation.path.clone(),
@@ -533,6 +525,11 @@ impl CleaningPlan {
                 FailureKind::PermissionDenied,
                 "no write permission on the parent directory",
             ));
+        }
+
+        // Dry run: everything above is validated, but nothing is removed.
+        if options.dry_run {
+            return Ok(());
         }
 
         // `symlink_metadata` describes the link itself, so removing a
@@ -983,6 +980,27 @@ mod tests {
         assert!(report.is_dry_run());
         assert_eq!(report.items_removed(), 1);
         assert_eq!(report.space_freed(), 5);
+
+        std::fs::remove_dir_all(&base).expect("cleanup");
+    }
+
+    #[test]
+    fn preview_validates_targets_like_a_real_run() {
+        let base = workspace("preview-validate");
+        let file = base.join("a.tmp");
+        std::fs::write(&file, b"x").expect("write");
+        let plan = approved_plan(&[&file]);
+
+        std::fs::remove_file(&file).expect("remove before preview");
+        let report = plan.preview();
+
+        assert_eq!(
+            report.items_removed(),
+            0,
+            "nothing is reported as removable"
+        );
+        assert_eq!(report.failures().len(), 1);
+        assert_eq!(report.failures()[0].kind, FailureKind::NotFound);
 
         std::fs::remove_dir_all(&base).expect("cleanup");
     }
