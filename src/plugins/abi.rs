@@ -29,6 +29,9 @@
 //! The descriptor crosses an FFI boundary. Plugin authors must uphold this
 //! contract; the loader validates the ABI version, rejects null strings and
 //! requires valid UTF-8.
+//!
+//! A complete plugin-author guide lives in `docs/plugin-development.md` in
+//! the repository.
 #![allow(unsafe_code)] // The ABI boundary is inherently unsafe; see the module docs.
 
 use std::ffi::{c_char, c_int, c_void};
@@ -81,4 +84,60 @@ pub struct PluginDescriptorV1 {
     pub handle: Option<unsafe extern "C" fn(*mut c_void, *const c_char) -> c_int>,
     /// Called exactly once when the plugin is unloaded.
     pub release: Option<unsafe extern "C" fn(*mut c_void)>,
+}
+
+/// A [`PluginDescriptorV1`] usable in a `static`.
+///
+/// Raw pointers are not `Sync`, so a descriptor cannot live in a `static`
+/// directly. This wrapper asserts the descriptor is immutable and that its
+/// callbacks are thread-safe, as the ABI contract requires.
+pub struct StaticDescriptor(PluginDescriptorV1);
+
+// SAFETY: the descriptor is never mutated after initialization, and the ABI
+// contract requires plugin callbacks to be thread-safe.
+unsafe impl Sync for StaticDescriptor {}
+
+impl StaticDescriptor {
+    /// Wrap a descriptor for use in a `static`.
+    pub const fn new(descriptor: PluginDescriptorV1) -> Self {
+        StaticDescriptor(descriptor)
+    }
+
+    /// A pointer to the wrapped descriptor.
+    pub fn get(&self) -> *const PluginDescriptorV1 {
+        std::ptr::from_ref(&self.0)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    unsafe extern "C" fn noop_cleanup(_state: *mut c_void) -> c_int {
+        0
+    }
+
+    static DESCRIPTOR: StaticDescriptor = StaticDescriptor::new(PluginDescriptorV1 {
+        api_version: ABI_VERSION,
+        id: c"test".as_ptr(),
+        name: c"test".as_ptr(),
+        version: c"0.1.0".as_ptr(),
+        description: c"test".as_ptr(),
+        state: std::ptr::null_mut(),
+        initialize: None,
+        cleanup: Some(noop_cleanup),
+        handle: None,
+        release: None,
+    });
+
+    #[test]
+    fn static_descriptor_exposes_its_contents() {
+        let pointer = DESCRIPTOR.get();
+        assert!(!pointer.is_null());
+
+        // SAFETY: the pointer references the static descriptor.
+        let descriptor = unsafe { &*pointer };
+        assert_eq!(descriptor.api_version, ABI_VERSION);
+        assert!(descriptor.cleanup.is_some());
+    }
 }

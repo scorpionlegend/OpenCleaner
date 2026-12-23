@@ -100,3 +100,5 @@ Licensed under MIT License. See [LICENSE](LICENSE) for details.
 
 - **GitHub**: https://github.com/scorpionlegend/OpenCleaner
 - **Issues**: https://github.com/scorpionlegend/OpenCleaner/issues
+- **Documentation**: https://github.com/scorpionlegend/OpenCleaner/wiki
+- **Plugin author guide**: [docs/plugin-development.md](docs/plugin-development.md)
