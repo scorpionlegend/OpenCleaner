@@ -252,6 +252,108 @@ impl ScanResult {
             matched_bytes: self.total_size(),
         }
     }
+
+    /// Per-category counts and sizes, sorted by category label.
+    pub fn category_breakdown(&self) -> Vec<(JunkCategory, usize, u64)> {
+        let mut grouped: std::collections::BTreeMap<&'static str, (JunkCategory, usize, u64)> =
+            std::collections::BTreeMap::new();
+
+        for item in &self.items {
+            let entry = grouped
+                .entry(item.category().label())
+                .or_insert((item.category(), 0, 0));
+            entry.1 += 1;
+            entry.2 += item.size();
+        }
+
+        grouped.into_values().collect()
+    }
+
+    /// One-line summary, e.g. `2 junk items (1.5 KiB) of 10 entries scanned`.
+    pub fn summary_line(&self) -> String {
+        format!(
+            "{} junk items ({}) of {} entries scanned",
+            self.junk_count(),
+            format_bytes(self.total_size()),
+            self.scanned_entries
+        )
+    }
+
+    /// Multi-line, human-readable report.
+    pub fn report(&self) -> String {
+        use std::fmt::Write;
+
+        let mut report = String::new();
+        let state = if self.cancelled {
+            "cancelled"
+        } else {
+            "complete"
+        };
+        let _ = writeln!(report, "Scan {state}");
+        let _ = writeln!(
+            report,
+            "  entries: {} ({} files, {} directories)",
+            self.scanned_entries, self.files, self.directories
+        );
+        let _ = writeln!(report, "  scanned: {}", format_bytes(self.scanned_bytes));
+        let _ = writeln!(
+            report,
+            "  junk: {} items, {} ({:.1}% of scanned bytes)",
+            self.junk_count(),
+            format_bytes(self.total_size()),
+            self.storage().reclaimable_ratio() * 100.0
+        );
+
+        for (category, count, size) in self.category_breakdown() {
+            let _ = writeln!(
+                report,
+                "    - {}: {} items, {}",
+                category.label(),
+                count,
+                format_bytes(size)
+            );
+        }
+
+        if !self.errors.is_empty() {
+            let _ = writeln!(report, "  errors: {}", self.errors.len());
+            for (path, message) in self.errors.iter().take(10) {
+                let _ = writeln!(report, "    - {}: {message}", path.display());
+            }
+            if self.errors.len() > 10 {
+                let _ = writeln!(report, "    ... and {} more", self.errors.len() - 10);
+            }
+        }
+
+        report
+    }
+}
+
+impl std::fmt::Display for ScanResult {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.summary_line())
+    }
+}
+
+/// Format a byte count as a human-readable string, e.g. `1.5 MiB`.
+///
+/// Uses binary units (1 KiB = 1024 B).
+// Precision loss is irrelevant for a human-readable size.
+#[allow(clippy::cast_precision_loss)]
+pub fn format_bytes(bytes: u64) -> String {
+    const UNITS: [&str; 5] = ["B", "KiB", "MiB", "GiB", "TiB"];
+
+    let mut value = bytes as f64;
+    let mut unit = 0;
+    while value >= 1024.0 && unit < UNITS.len() - 1 {
+        value /= 1024.0;
+        unit += 1;
+    }
+
+    if unit == 0 {
+        format!("{bytes} B")
+    } else {
+        format!("{value:.1} {}", UNITS[unit])
+    }
 }
 
 /// Aggregate storage statistics for a scan.
@@ -542,5 +644,94 @@ mod tests {
 
         assert!(stats.is_empty());
         assert_eq!(stats.reclaimable_ratio(), 0.0);
+    }
+
+    #[test]
+    fn format_bytes_uses_binary_units() {
+        assert_eq!(format_bytes(0), "0 B");
+        assert_eq!(format_bytes(1023), "1023 B");
+        assert_eq!(format_bytes(1024), "1.0 KiB");
+        assert_eq!(format_bytes(1536), "1.5 KiB");
+        assert_eq!(format_bytes(1024 * 1024), "1.0 MiB");
+        assert_eq!(format_bytes(3 * 1024 * 1024 * 1024), "3.0 GiB");
+        assert!(format_bytes(u64::MAX).ends_with("TiB"));
+    }
+
+    fn populated_result() -> ScanResult {
+        let mut result = ScanResult::new();
+        result.record_file(300);
+        result.record_directory();
+        result.push(
+            JunkItem::new(
+                "/tmp/a.tmp",
+                JunkCategory::Temporary,
+                DetectionConfidence::High,
+                "temporary",
+            )
+            .with_size(100),
+        );
+        result.push(
+            JunkItem::new(
+                "/tmp/b.tmp",
+                JunkCategory::Temporary,
+                DetectionConfidence::High,
+                "temporary",
+            )
+            .with_size(50),
+        );
+        result.push(
+            JunkItem::new(
+                "/tmp/c.cache",
+                JunkCategory::Cache,
+                DetectionConfidence::Medium,
+                "cache",
+            )
+            .with_size(25),
+        );
+        result.record_error("/tmp/locked", "permission denied");
+        result
+    }
+
+    #[test]
+    fn category_breakdown_is_sorted_and_aggregated() {
+        let breakdown = populated_result().category_breakdown();
+
+        assert_eq!(
+            breakdown,
+            vec![
+                (JunkCategory::Cache, 1, 25),
+                (JunkCategory::Temporary, 2, 150),
+            ]
+        );
+    }
+
+    #[test]
+    fn report_contains_totals_breakdown_and_errors() {
+        let report = populated_result().report();
+
+        assert!(report.starts_with("Scan complete"));
+        assert!(report.contains("junk: 3 items"));
+        assert!(report.contains("temporary: 2 items"));
+        assert!(report.contains("cache: 1 items"));
+        assert!(report.contains("errors: 1"));
+        assert!(report.contains("/tmp/locked"));
+        assert!(report.contains("175 B"));
+    }
+
+    #[test]
+    fn cancelled_report_is_labelled() {
+        let mut result = populated_result();
+        result.mark_cancelled();
+
+        assert!(result.report().starts_with("Scan cancelled"));
+    }
+
+    #[test]
+    fn display_is_a_one_line_summary() {
+        let rendered = populated_result().to_string();
+
+        assert!(rendered.contains("3 junk items"));
+        assert!(rendered.contains("entries scanned"));
+        assert!(!rendered.contains('\n'));
     }
 }

@@ -33,19 +33,9 @@ fn main() -> Result<()> {
     println!("Scanning {} ...", workspace.display());
     let scan = engine.scan_dir(&workspace)?;
 
-    println!(
-        "Found {} potential junk items ({} bytes) in {} entries",
-        scan.junk_count(),
-        scan.total_size(),
-        scan.scanned_entries()
-    );
+    print!("{}", scan.report());
     for item in scan.items() {
-        println!(
-            "  - {} [{}] ({})",
-            item.path().display(),
-            item.category().label(),
-            item.reason()
-        );
+        println!("  - {}", item.path().display());
     }
 
     // Cleaning in dry-run mode only simulates the removals.
