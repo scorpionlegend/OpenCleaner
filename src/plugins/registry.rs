@@ -242,16 +242,35 @@ mod tests {
     use crate::plugins::PluginOperation;
     use std::sync::atomic::{AtomicUsize, Ordering};
 
-    static INIT_CALLS: AtomicUsize = AtomicUsize::new(0);
-    static CLEAN_CALLS: AtomicUsize = AtomicUsize::new(0);
+    /// Per-test call counters (tests run in parallel, so no shared statics).
+    #[derive(Clone, Default)]
+    struct Counters {
+        initialized: std::sync::Arc<AtomicUsize>,
+        cleaned: std::sync::Arc<AtomicUsize>,
+    }
+
+    impl Counters {
+        fn initialized(&self) -> usize {
+            self.initialized.load(Ordering::SeqCst)
+        }
+
+        fn cleaned(&self) -> usize {
+            self.cleaned.load(Ordering::SeqCst)
+        }
+    }
 
     struct TestPlugin {
         metadata: PluginMetadata,
         fail_init: bool,
+        counters: Counters,
     }
 
     impl TestPlugin {
         fn new(id: &str) -> Self {
+            TestPlugin::counted(id, Counters::default())
+        }
+
+        fn counted(id: &str, counters: Counters) -> Self {
             TestPlugin {
                 metadata: PluginMetadata {
                     id: id.to_string(),
@@ -264,6 +283,7 @@ mod tests {
                     enabled_by_default: true,
                 },
                 fail_init: false,
+                counters,
             }
         }
 
@@ -284,12 +304,12 @@ mod tests {
             if self.fail_init {
                 return Err(Error::Plugin("init failed".to_string()));
             }
-            INIT_CALLS.fetch_add(1, Ordering::SeqCst);
+            self.counters.initialized.fetch_add(1, Ordering::SeqCst);
             Ok(())
         }
 
         fn cleanup(&mut self) -> Result<(), Error> {
-            CLEAN_CALLS.fetch_add(1, Ordering::SeqCst);
+            self.counters.cleaned.fetch_add(1, Ordering::SeqCst);
             Ok(())
         }
 
@@ -327,10 +347,10 @@ mod tests {
 
     #[test]
     fn initialize_all_updates_state_and_is_idempotent() {
-        INIT_CALLS.store(0, Ordering::SeqCst);
+        let counters = Counters::default();
         let mut registry = registry_with(vec![
-            Box::new(TestPlugin::new("b")),
-            Box::new(TestPlugin::new("a")),
+            Box::new(TestPlugin::counted("b", counters.clone())),
+            Box::new(TestPlugin::counted("a", counters.clone())),
         ]);
 
         let results = registry.initialize_all();
@@ -340,21 +360,22 @@ mod tests {
         assert_eq!(results[1].0, "b");
         assert!(results.iter().all(|(_, result)| result.is_ok()));
         assert_eq!(registry.state("a"), Some(PluginState::Initialized));
-        assert_eq!(INIT_CALLS.load(Ordering::SeqCst), 2);
+        assert_eq!(counters.initialized(), 2);
 
         // Already initialized plugins are skipped.
         assert!(registry.initialize_all().is_empty());
-        assert_eq!(INIT_CALLS.load(Ordering::SeqCst), 2);
+        assert_eq!(counters.initialized(), 2);
     }
 
     #[test]
     fn disabled_plugins_are_skipped() {
-        INIT_CALLS.store(0, Ordering::SeqCst);
-        let mut registry = registry_with(vec![Box::new(TestPlugin::new("a"))]);
+        let counters = Counters::default();
+        let mut registry =
+            registry_with(vec![Box::new(TestPlugin::counted("a", counters.clone()))]);
         registry.set_enabled("a", false).expect("disable");
 
         assert!(registry.initialize_all().is_empty());
-        assert_eq!(INIT_CALLS.load(Ordering::SeqCst), 0);
+        assert_eq!(counters.initialized(), 0);
         assert_eq!(registry.state("a"), Some(PluginState::Registered));
     }
 
@@ -376,10 +397,10 @@ mod tests {
 
     #[test]
     fn cleanup_all_runs_in_reverse_order() {
-        CLEAN_CALLS.store(0, Ordering::SeqCst);
+        let counters = Counters::default();
         let mut registry = registry_with(vec![
-            Box::new(TestPlugin::new("a")),
-            Box::new(TestPlugin::new("b")),
+            Box::new(TestPlugin::counted("a", counters.clone())),
+            Box::new(TestPlugin::counted("b", counters.clone())),
         ]);
         registry.initialize_all();
 
@@ -388,7 +409,7 @@ mod tests {
         assert_eq!(results.len(), 2);
         assert_eq!(results[0].0, "b", "cleanup runs in reverse ID order");
         assert_eq!(results[1].0, "a");
-        assert_eq!(CLEAN_CALLS.load(Ordering::SeqCst), 2);
+        assert_eq!(counters.cleaned(), 2);
         assert_eq!(registry.state("a"), Some(PluginState::Registered));
 
         // Nothing to clean up afterwards.
