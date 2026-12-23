@@ -107,6 +107,11 @@ impl StaticDescriptor {
     pub fn get(&self) -> *const PluginDescriptorV1 {
         std::ptr::from_ref(&self.0)
     }
+
+    /// A reference to the wrapped descriptor.
+    pub fn descriptor(&self) -> &PluginDescriptorV1 {
+        &self.0
+    }
 }
 
 #[cfg(test)]
