@@ -161,6 +161,9 @@ impl JunkItem {
 pub struct ScanResult {
     items: Vec<JunkItem>,
     scanned_entries: u64,
+    files: u64,
+    directories: u64,
+    scanned_bytes: u64,
     errors: Vec<(PathBuf, String)>,
     cancelled: bool,
 }
@@ -179,6 +182,19 @@ impl ScanResult {
     /// Record that `count` entries were visited.
     pub fn record_scanned(&mut self, count: u64) {
         self.scanned_entries += count;
+    }
+
+    /// Record a visited file of `size` bytes.
+    pub fn record_file(&mut self, size: u64) {
+        self.scanned_entries += 1;
+        self.files += 1;
+        self.scanned_bytes += size;
+    }
+
+    /// Record a visited directory.
+    pub fn record_directory(&mut self) {
+        self.scanned_entries += 1;
+        self.directories += 1;
     }
 
     /// Record an error encountered while scanning `path`.
@@ -224,6 +240,52 @@ impl ScanResult {
     /// Whether nothing was detected.
     pub fn is_empty(&self) -> bool {
         self.items.is_empty()
+    }
+
+    /// Aggregate storage statistics for this scan.
+    pub fn storage(&self) -> StorageStats {
+        StorageStats {
+            entries: self.scanned_entries,
+            files: self.files,
+            directories: self.directories,
+            scanned_bytes: self.scanned_bytes,
+            matched_bytes: self.total_size(),
+        }
+    }
+}
+
+/// Aggregate storage statistics for a scan.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct StorageStats {
+    /// Visited entries (files, directories and skipped entries).
+    pub entries: u64,
+    /// Visited files.
+    pub files: u64,
+    /// Visited directories.
+    pub directories: u64,
+    /// Bytes of all visited files.
+    pub scanned_bytes: u64,
+    /// Bytes of detected junk items.
+    pub matched_bytes: u64,
+}
+
+impl StorageStats {
+    /// Share of scanned bytes that are reclaimable, in `0.0..=1.0`.
+    ///
+    /// Returns `0.0` when nothing was scanned.
+    // A ratio is approximate by nature; f64 precision is sufficient.
+    #[allow(clippy::cast_precision_loss)]
+    pub fn reclaimable_ratio(&self) -> f64 {
+        if self.scanned_bytes == 0 {
+            0.0
+        } else {
+            self.matched_bytes as f64 / self.scanned_bytes as f64
+        }
+    }
+
+    /// Whether no entry was visited.
+    pub fn is_empty(&self) -> bool {
+        self.entries == 0
     }
 }
 
@@ -445,5 +507,40 @@ mod tests {
         assert!(cached.metadata().is_ok());
 
         std::fs::remove_dir(&base).expect("cleanup");
+    }
+
+    #[test]
+    fn storage_statistics_aggregate_entries() {
+        let mut result = ScanResult::new();
+        result.record_file(100);
+        result.record_file(50);
+        result.record_directory();
+        result.push(
+            JunkItem::new(
+                "/tmp/a.tmp",
+                JunkCategory::Temporary,
+                DetectionConfidence::High,
+                "x",
+            )
+            .with_size(100),
+        );
+
+        let stats = result.storage();
+
+        assert_eq!(stats.entries, 3);
+        assert_eq!(stats.files, 2);
+        assert_eq!(stats.directories, 1);
+        assert_eq!(stats.scanned_bytes, 150);
+        assert_eq!(stats.matched_bytes, 100);
+        assert!((stats.reclaimable_ratio() - 100.0 / 150.0).abs() < f64::EPSILON);
+        assert!(!stats.is_empty());
+    }
+
+    #[test]
+    fn storage_ratio_of_empty_scan_is_zero() {
+        let stats = ScanResult::new().storage();
+
+        assert!(stats.is_empty());
+        assert_eq!(stats.reclaimable_ratio(), 0.0);
     }
 }

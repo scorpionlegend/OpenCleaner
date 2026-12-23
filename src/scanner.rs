@@ -271,7 +271,7 @@ impl Scanner {
                 continue;
             }
 
-            result.record_scanned(1);
+            result.record_directory();
 
             // Excluded directories are skipped entirely (no detection, no descent).
             if self.is_excluded(&path) {
@@ -360,7 +360,7 @@ impl Scanner {
 
     /// Process a single file entry.
     fn visit_file(&self, path: &Path, metadata: &FileMetadata, result: &mut ScanResult) {
-        result.record_scanned(1);
+        result.record_file(metadata.size);
 
         // Never cross filesystem boundaries for links.
         if metadata.is_symlink && !self.config.follow_symlinks {
@@ -919,6 +919,25 @@ mod tests {
         assert!(item.has_metadata(), "scanner attaches what it already read");
         let metadata = item.metadata().expect("metadata");
         assert_eq!(metadata.size, 5);
+
+        fs::remove_dir_all(&base).expect("cleanup");
+    }
+
+    #[test]
+    fn storage_is_calculated_during_scans() {
+        let base = workspace("storage");
+        write(&base.join("a.tmp"), b"1234");
+        write(&base.join("b.txt"), b"12");
+
+        let scanned = scanner(ScanConfig::default()).scan(&base).expect("scan");
+        let stats = scanned.storage();
+
+        assert!(stats.files >= 2);
+        assert!(stats.directories >= 1, "the root directory is visited");
+        assert_eq!(stats.entries, scanned.scanned_entries());
+        assert!(stats.scanned_bytes >= 6);
+        assert_eq!(stats.matched_bytes, scanned.total_size());
+        assert!(stats.reclaimable_ratio() > 0.0);
 
         fs::remove_dir_all(&base).expect("cleanup");
     }
