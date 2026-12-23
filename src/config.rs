@@ -39,6 +39,12 @@ pub struct CleaningConfig {
     /// Whether to generate cleaning reports
     #[serde(default = "default_true")]
     pub generate_reports: bool,
+    /// Declarative custom detection rules, one rule per entry.
+    ///
+    /// See [`crate::rules::JunkRule::parse`] for the format. Rules are added
+    /// to the built-in set when the engine initializes.
+    #[serde(default)]
+    pub custom_rules: Vec<String>,
 }
 
 fn default_true() -> bool {
@@ -133,6 +139,7 @@ impl Default for CleaningConfig {
             include_app_leftovers: true,
             exclusions: vec![],
             generate_reports: true,
+            custom_rules: vec![],
         }
     }
 }

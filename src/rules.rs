@@ -7,6 +7,7 @@
 //! Rules never delete anything. A match is a suggestion that the cleaning API
 //! must present for approval.
 
+use crate::error::Error;
 use crate::model::{DetectionConfidence, JunkCategory};
 use std::path::{Path, PathBuf};
 
@@ -127,6 +128,83 @@ impl JunkRule {
     pub fn matches(&self, path: &Path, size: u64) -> bool {
         self.pattern.matches(path, size)
     }
+
+    /// Parse a declarative rule line.
+    ///
+    /// Format:
+    ///
+    /// ```text
+    /// <kind> <value> [category=<category>] [confidence=<level>] [exclude]
+    /// ```
+    ///
+    /// Kinds: `extension`, `name`, `prefix`, `suffix`, `contains`,
+    /// `directory`, `size` (value `min:max`, `max` 0 = unbounded).
+    /// Categories: `temporary`, `cache`, `log`, `application-leftover`,
+    /// `residual`, `other`. Levels: `low`, `medium`, `high`.
+    /// `exclude` turns the rule into an exclusion rule.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`Error::Config`] for unknown kinds, options or values.
+    pub fn parse(line: &str) -> Result<JunkRule, Error> {
+        let mut tokens = line.split_whitespace();
+        let kind = tokens
+            .next()
+            .ok_or_else(|| Error::Config("rule is empty".to_string()))?;
+        let value = tokens
+            .next()
+            .ok_or_else(|| Error::Config(format!("rule `{kind}` is missing a value")))?;
+
+        let pattern = match kind {
+            "extension" => RulePattern::Extension(value.to_string()),
+            "name" => RulePattern::FileName(value.to_string()),
+            "prefix" => RulePattern::NamePrefix(value.to_string()),
+            "suffix" => RulePattern::NameSuffix(value.to_string()),
+            "contains" => RulePattern::NameContains(value.to_string()),
+            "directory" => RulePattern::DirectoryContains(value.to_string()),
+            "size" => {
+                let (min, max) = value
+                    .split_once(':')
+                    .ok_or_else(|| Error::Config("size value must be `min:max`".to_string()))?;
+                RulePattern::Size {
+                    min: min
+                        .parse()
+                        .map_err(|_| Error::Config(format!("invalid size `{min}`")))?,
+                    max: max
+                        .parse()
+                        .map_err(|_| Error::Config(format!("invalid size `{max}`")))?,
+                }
+            }
+            other => return Err(Error::Config(format!("unknown rule kind `{other}`"))),
+        };
+
+        let mut rule = JunkRule::new(kind, line, pattern);
+
+        for option in tokens {
+            if option == "exclude" {
+                rule.negative = true;
+                continue;
+            }
+
+            let (key, raw) = option
+                .split_once('=')
+                .ok_or_else(|| Error::Config(format!("invalid rule option `{option}`")))?;
+
+            match key {
+                "category" => {
+                    rule.category = JunkCategory::from_label(raw)
+                        .ok_or_else(|| Error::Config(format!("unknown category `{raw}`")))?;
+                }
+                "confidence" => {
+                    rule.confidence = DetectionConfidence::from_label(raw)
+                        .ok_or_else(|| Error::Config(format!("unknown confidence `{raw}`")))?;
+                }
+                other => return Err(Error::Config(format!("unknown rule option `{other}`"))),
+            }
+        }
+
+        Ok(rule)
+    }
 }
 
 /// A rule that matched an item.
@@ -167,6 +245,38 @@ impl RuleSet {
     /// All rules, in evaluation order.
     pub fn rules(&self) -> &[JunkRule] {
         &self.rules
+    }
+
+    /// Parse a rule configuration.
+    ///
+    /// One rule per line (see [`JunkRule::parse`]); blank lines and lines
+    /// starting with `#` are ignored. The resulting set contains only the
+    /// configured rules - combine with [`RuleSet::default`] when the built-in
+    /// rules should stay active.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`Error::Config`] with the line number for invalid rules.
+    pub fn from_config(text: &str) -> Result<Self, Error> {
+        let mut rules = Vec::new();
+
+        for (index, line) in text.lines().enumerate() {
+            let line = line.trim();
+            if line.is_empty() || line.starts_with('#') {
+                continue;
+            }
+            rules.push(
+                JunkRule::parse(line)
+                    .map_err(|error| Error::Config(format!("line {}: {error}", index + 1)))?,
+            );
+        }
+
+        Ok(RuleSet { rules })
+    }
+
+    /// Append all rules of `other` to this set.
+    pub fn merge(&mut self, other: RuleSet) {
+        self.rules.extend(other.rules);
     }
 
     /// Evaluate the rules against `path` (with `size` in bytes).
@@ -1179,6 +1289,85 @@ mod tests {
 
         let log = set.evaluate(Path::new("app.log"), 100).expect("log match");
         assert_eq!(log.category, JunkCategory::Log);
+    }
+
+    #[test]
+    fn declarative_rules_parse_all_kinds() {
+        let extension = JunkRule::parse("extension .tmp").expect("parse");
+        assert!(extension.matches(Path::new("a.tmp"), 0));
+
+        let name = JunkRule::parse("name Thumbs.db").expect("parse");
+        assert!(name.matches(Path::new("dir/Thumbs.db"), 0));
+
+        let prefix = JunkRule::parse("prefix ~").expect("parse");
+        assert!(prefix.matches(Path::new("~draft.md"), 0));
+
+        let suffix = JunkRule::parse("suffix .swp").expect("parse");
+        assert!(suffix.matches(Path::new("file.swp"), 0));
+
+        let contains = JunkRule::parse("contains crash").expect("parse");
+        assert!(contains.matches(Path::new("app-crash.txt"), 0));
+
+        let directory = JunkRule::parse("directory cache").expect("parse");
+        assert!(directory.matches(Path::new("/home/u/.cache/x"), 0));
+
+        let size = JunkRule::parse("size 10:20").expect("parse");
+        assert!(size.matches(Path::new("x"), 15));
+        assert!(!size.matches(Path::new("x"), 9));
+    }
+
+    #[test]
+    fn declarative_rules_support_options() {
+        let rule =
+            JunkRule::parse("extension .tmp category=cache confidence=low exclude").expect("parse");
+
+        assert_eq!(rule.category, JunkCategory::Cache);
+        assert_eq!(rule.confidence, DetectionConfidence::Low);
+        assert!(rule.negative);
+    }
+
+    #[test]
+    fn declarative_rules_reject_invalid_input() {
+        for line in [
+            "bogus value",
+            "extension",
+            "extension .tmp category=nonsense",
+            "extension .tmp confidence=extreme",
+            "extension .tmp unknown=1",
+            "extension .tmp freeform",
+            "size nope",
+            "size a:b",
+        ] {
+            assert!(JunkRule::parse(line).is_err(), "{line} must be rejected");
+        }
+    }
+
+    #[test]
+    fn rule_set_parses_configuration_text() {
+        let text = "# comment\n\nextension .tmp confidence=high\ndirectory cache\n";
+        let set = RuleSet::from_config(text).expect("parse");
+
+        assert_eq!(set.rules().len(), 2);
+        assert!(set.evaluate(Path::new("a.tmp"), 0).is_some());
+        assert!(set.evaluate(Path::new("/home/u/.cache/x"), 0).is_some());
+    }
+
+    #[test]
+    fn rule_set_config_errors_have_line_numbers() {
+        let error = RuleSet::from_config("extension .tmp\nbogus value\n").expect_err("must fail");
+
+        match error {
+            Error::Config(message) => assert!(message.contains("line 2")),
+            other => panic!("unexpected error: {other}"),
+        }
+    }
+
+    #[test]
+    fn rule_sets_merge() {
+        let mut set = RuleSet::from_config("contains crash").expect("parse");
+        set.merge(RuleSet::default());
+
+        assert!(set.rules().len() > 1);
     }
 
     #[test]

@@ -99,10 +99,28 @@ impl Engine {
             );
         }
 
+        // Built-in rules plus the configured custom rules.
+        let mut rule_set = RuleSet::default();
+        for line in &config.cleaning.custom_rules {
+            rule_set.add_rule(
+                crate::rules::JunkRule::parse(line)
+                    .map_err(|error| Error::Config(format!("custom rule `{line}`: {error}")))?,
+            );
+        }
+        if !config.cleaning.custom_rules.is_empty() {
+            crate::diag!(
+                diagnostics,
+                Level::Debug,
+                "engine",
+                "loaded {} custom detection rules",
+                config.cleaning.custom_rules.len()
+            );
+        }
+
         Ok(Engine {
             config,
             platform,
-            detector: Detector::new(RuleSet::default()),
+            detector: Detector::new(rule_set),
             plugins: PluginRegistry::default(),
             diagnostics,
         })
@@ -801,5 +819,43 @@ mod tests {
         assert_eq!(report.items_removed(), 1);
 
         std::fs::remove_dir_all(&base).expect("cleanup");
+    }
+
+    #[test]
+    fn custom_rules_from_config_are_active() {
+        let config = OpenCleanerConfig {
+            cleaning: CleaningConfig {
+                custom_rules: vec!["contains crash".to_string()],
+                ..CleaningConfig::default()
+            },
+            ..OpenCleanerConfig::default()
+        };
+        let engine = Engine::new(config).expect("engine initializes");
+
+        assert!(
+            engine
+                .rules()
+                .evaluate(std::path::Path::new("app-crash-report.txt"), 10)
+                .is_some()
+        );
+        assert!(
+            engine
+                .rules()
+                .evaluate(std::path::Path::new("main.rs"), 10)
+                .is_none()
+        );
+    }
+
+    #[test]
+    fn invalid_custom_rules_are_rejected_at_initialization() {
+        let config = OpenCleanerConfig {
+            cleaning: CleaningConfig {
+                custom_rules: vec!["bogus value".to_string()],
+                ..CleaningConfig::default()
+            },
+            ..OpenCleanerConfig::default()
+        };
+
+        assert!(matches!(Engine::new(config), Err(Error::Config(_))));
     }
 }

@@ -27,6 +27,16 @@ impl DetectionConfidence {
             DetectionConfidence::High => "high",
         }
     }
+
+    /// Parse a label (`low`, `medium`, `high`), case-insensitive.
+    pub fn from_label(label: &str) -> Option<Self> {
+        match label.to_lowercase().as_str() {
+            "low" => Some(DetectionConfidence::Low),
+            "medium" => Some(DetectionConfidence::Medium),
+            "high" => Some(DetectionConfidence::High),
+            _ => None,
+        }
+    }
 }
 
 /// Category of detected junk.
@@ -48,6 +58,19 @@ pub enum JunkCategory {
 }
 
 impl JunkCategory {
+    /// Parse a label (`temporary`, `cache`, ...), case-insensitive.
+    pub fn from_label(label: &str) -> Option<Self> {
+        match label.to_lowercase().as_str() {
+            "temporary" => Some(JunkCategory::Temporary),
+            "cache" => Some(JunkCategory::Cache),
+            "log" => Some(JunkCategory::Log),
+            "application-leftover" => Some(JunkCategory::ApplicationLeftover),
+            "residual" => Some(JunkCategory::Residual),
+            "other" => Some(JunkCategory::Other),
+            _ => None,
+        }
+    }
+
     /// Short lowercase label, e.g. `"cache"`.
     pub fn label(self) -> &'static str {
         match self {
