@@ -803,11 +803,13 @@ pub struct LeftoverInfo {
 /// checking that the application is no longer installed, so confidence is
 /// low. The result is a hint for the cleaning API.
 pub fn identify_leftover(path: &std::path::Path) -> Option<LeftoverInfo> {
-    classify_under_roots(path, &application_roots())
+    classify_under_roots(path, &application_data_roots())
 }
 
 /// Application data roots for the current user and platform.
-fn application_roots() -> Vec<(PathBuf, LeftoverKind)> {
+///
+/// Each root is paired with the kind of data stored below it.
+pub fn application_data_roots() -> Vec<(PathBuf, LeftoverKind)> {
     let mut roots = Vec::new();
 
     for (variable, kind) in [
