@@ -530,6 +530,15 @@ impl PluginLoader {
             )));
         }
 
+        let report = PluginApiVersion {
+            major: metadata.api_version,
+            minor: 0,
+        }
+        .check(PluginApiVersion::CURRENT);
+        if !report.compatible {
+            return Err(Error::Plugin(report.reason));
+        }
+
         Ok(())
     }
 

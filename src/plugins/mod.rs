@@ -17,7 +17,7 @@ pub mod registry;
 use crate::error::Error;
 use std::path::PathBuf;
 
-pub use api::{PluginApiVersion, PluginFactory};
+pub use api::{CompatibilityReport, PluginApiVersion, PluginFactory};
 pub use loader::{
     LoadedPlugin, PluginLoader, PluginProvider, StaticPlugins, is_plugin_library, library_extension,
 };

@@ -25,11 +25,78 @@ impl PluginApiVersion {
     pub fn is_compatible(&self, other: PluginApiVersion) -> bool {
         self.major == other.major
     }
+
+    /// Check whether a plugin targeting this version can run on `host`.
+    ///
+    /// Rules:
+    /// - the major versions must match (breaking changes bump the major);
+    /// - the plugin's minor version must not exceed the host's, since a
+    ///   plugin may rely on APIs added in a newer minor release.
+    pub fn check(&self, host: PluginApiVersion) -> CompatibilityReport {
+        let compatible = self.major == host.major && self.minor <= host.minor;
+
+        let reason = if self.major != host.major {
+            format!(
+                "major API version mismatch: plugin targets {}, host provides {}",
+                self.major, host.major
+            )
+        } else if self.minor > host.minor {
+            format!(
+                "plugin requires API {}.{}, host provides only {}.{}",
+                self.major, self.minor, host.major, host.minor
+            )
+        } else {
+            format!(
+                "plugin targets API {}.{}, host provides {}.{}",
+                self.major, self.minor, host.major, host.minor
+            )
+        };
+
+        CompatibilityReport {
+            compatible,
+            plugin_api: *self,
+            host_api: host,
+            reason,
+        }
+    }
 }
 
 impl Default for PluginApiVersion {
     fn default() -> Self {
         PluginApiVersion::CURRENT
+    }
+}
+
+/// Result of checking a plugin's API version against the host.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CompatibilityReport {
+    /// Whether the plugin can run on this host.
+    pub compatible: bool,
+    /// API version the plugin targets.
+    pub plugin_api: PluginApiVersion,
+    /// API version the host provides.
+    pub host_api: PluginApiVersion,
+    /// Explanation of the result.
+    pub reason: String,
+}
+
+impl CompatibilityReport {
+    /// Check a plugin targeting `plugin_api` against the current host.
+    pub fn against_current(plugin_api: PluginApiVersion) -> Self {
+        plugin_api.check(PluginApiVersion::CURRENT)
+    }
+
+    /// Turn the report into a result: the reason becomes the error.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`crate::error::Error::Plugin`] when the plugin is incompatible.
+    pub fn into_result(self) -> Result<Self> {
+        if self.compatible {
+            Ok(self)
+        } else {
+            Err(crate::error::Error::Plugin(self.reason))
+        }
     }
 }
 
@@ -42,9 +109,15 @@ pub trait PluginFactory: Send + Sync {
     fn metadata(&self) -> &PluginMetadata;
 
     /// Check whether the plugin is compatible with the given API version.
+    ///
+    /// `PluginMetadata::api_version` holds the plugin's major API version.
     fn is_compatible(&self, api_version: PluginApiVersion) -> bool {
-        // `PluginMetadata::api_version` holds the plugin's major API version.
-        self.metadata().api_version == api_version.major
+        PluginApiVersion {
+            major: self.metadata().api_version,
+            minor: 0,
+        }
+        .check(api_version)
+        .compatible
     }
 }
 
@@ -145,6 +218,60 @@ mod tests {
     #[test]
     fn default_api_version_is_current() {
         assert_eq!(PluginApiVersion::default(), PluginApiVersion::CURRENT);
+    }
+
+    #[test]
+    fn compatibility_rules() {
+        let host = PluginApiVersion { major: 1, minor: 2 };
+
+        assert!(
+            PluginApiVersion { major: 1, minor: 0 }
+                .check(host)
+                .compatible
+        );
+        assert!(
+            PluginApiVersion { major: 1, minor: 2 }
+                .check(host)
+                .compatible
+        );
+        assert!(
+            !PluginApiVersion { major: 1, minor: 3 }
+                .check(host)
+                .compatible,
+            "a plugin may require a newer minor API than the host provides"
+        );
+        assert!(
+            !PluginApiVersion { major: 2, minor: 0 }
+                .check(host)
+                .compatible
+        );
+    }
+
+    #[test]
+    fn compatibility_report_explains_the_result() {
+        let minor = PluginApiVersion { major: 1, minor: 5 }.check(PluginApiVersion::CURRENT);
+        assert!(!minor.compatible);
+        assert!(minor.reason.contains("requires API"));
+        assert_eq!(minor.host_api, PluginApiVersion::CURRENT);
+
+        let major = PluginApiVersion { major: 9, minor: 0 }.check(PluginApiVersion::CURRENT);
+        assert!(major.reason.contains("major API version mismatch"));
+
+        assert!(
+            PluginApiVersion::CURRENT
+                .check(PluginApiVersion::CURRENT)
+                .into_result()
+                .is_ok()
+        );
+        assert!(minor.into_result().is_err());
+    }
+
+    #[test]
+    fn against_current_uses_host_version() {
+        let report = CompatibilityReport::against_current(PluginApiVersion::CURRENT);
+
+        assert!(report.compatible);
+        assert_eq!(report.host_api, PluginApiVersion::CURRENT);
     }
 
     #[test]
