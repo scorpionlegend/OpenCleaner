@@ -221,7 +221,12 @@ mod tests {
     #[test]
     fn symlinks_are_not_followed() {
         let base = workspace("symlink");
-        let outside = base.join("outside");
+        // The target lives outside the scanned root.
+        let outside = std::env::temp_dir().join(format!(
+            "opencleaner-tempfiles-outside-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&outside);
         let target = outside.join("old-target.tmp");
         write_aged(&target, Duration::from_secs(30 * 86_400));
         std::os::unix::fs::symlink(&outside, base.join("link")).expect("create symlink");
@@ -237,8 +242,13 @@ mod tests {
             !found.iter().any(|file| file.path == target),
             "the symlinked directory must not be traversed"
         );
+        assert!(
+            !found.iter().any(|file| file.path == base.join("link")),
+            "the symlink itself is skipped"
+        );
 
         std::fs::remove_dir_all(&base).expect("cleanup");
+        std::fs::remove_dir_all(&outside).expect("cleanup outside");
     }
 
     #[test]
