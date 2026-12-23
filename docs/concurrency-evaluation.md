@@ -47,6 +47,22 @@ Implemented an **opt-in** parallel scan instead of always-on concurrency:
 - **Storage media matters**: on spinning disks parallel seeks can be slower
   than sequential traversal; on SSDs/NVMe it usually helps.
 
+## Initial measurements
+
+From `cargo run --release --example scan_benchmark` (synthetic tree: 20
+directories × 50 files, 1021 entries) on a Windows 11 development machine
+with 4 workers:
+
+| Mode | Time | Throughput |
+|------|------|-----------|
+| Sequential | 126 ms | ~8,100 entries/s |
+| Parallel (4 workers) | 71 ms | ~14,500 entries/s |
+
+That is roughly a 1.8× speedup for this tree. These are single-run numbers
+from one machine: treat them as a sanity check, not as a benchmark gate.
+Re-measure on each supported platform and storage type before changing any
+defaults.
+
 ## Recommendation
 
 Keep the parallel scan opt-in until the roadmap's benchmarking task
