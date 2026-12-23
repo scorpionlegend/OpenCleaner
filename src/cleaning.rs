@@ -294,6 +294,59 @@ impl CleaningPlan {
         Ok(plan)
     }
 
+    /// Plan removals for `items`, expanding approved directories into their
+    /// contents.
+    ///
+    /// A plain plan leaves a non-empty directory in place (its contents were
+    /// never planned). With tree planning, every entry below an approved
+    /// directory is added as a candidate as well, so the directory can be
+    /// removed after its contents. Each expanded entry still goes through the
+    /// same safety checks (protection, boundary, approval is inherited).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`Error::InvalidPath`] for an empty candidate path.
+    pub fn plan_tree(items: &[JunkItem], approvals: &Approvals) -> Result<Self, Error> {
+        Self::plan_tree_within(items, approvals, None)
+    }
+
+    /// Like [`CleaningPlan::plan_tree`], additionally restricting removals to
+    /// `boundary`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`Error::InvalidPath`] for an empty candidate path.
+    pub fn plan_tree_within(
+        items: &[JunkItem],
+        approvals: &Approvals,
+        boundary: Option<&Path>,
+    ) -> Result<Self, Error> {
+        let mut expanded: Vec<JunkItem> = Vec::with_capacity(items.len());
+        let mut inherited: Vec<JunkItem> = Vec::new();
+
+        for item in items {
+            expanded.push(item.clone());
+
+            let is_approved_dir = approvals.is_approved(item.path())
+                && item
+                    .path()
+                    .symlink_metadata()
+                    .is_ok_and(|metadata| metadata.is_dir());
+
+            if is_approved_dir {
+                expand_directory(item, boundary, &mut inherited);
+            }
+        }
+        expanded.extend(inherited.iter().cloned());
+
+        // Expanded contents inherit the approval of their directory; the
+        // original candidates do not.
+        let mut effective = approvals.clone();
+        effective.approve_items(&inherited);
+
+        Self::plan_within(&expanded, &effective, boundary)
+    }
+
     /// Record a skipped candidate.
     fn skip(&mut self, path: &Path, reason: &str) {
         self.skipped.push(SkippedItem {
@@ -401,6 +454,49 @@ impl CleaningPlan {
 /// Number of components in a path.
 fn path_depth(path: &Path) -> usize {
     path.components().count()
+}
+
+/// Add every entry below `root` as a candidate, inheriting `root`'s
+/// category, confidence and reason.
+///
+/// Symbolic links are never followed: a link is added as an entry but its
+/// target is not traversed. Entries outside `boundary` are not added.
+fn expand_directory(item: &JunkItem, boundary: Option<&Path>, out: &mut Vec<JunkItem>) {
+    let mut stack = vec![item.path().to_path_buf()];
+
+    while let Some(current) = stack.pop() {
+        let Ok(entries) = std::fs::read_dir(&current) else {
+            continue;
+        };
+
+        for entry in entries.flatten() {
+            let child = entry.path();
+
+            if let Some(boundary) = boundary {
+                if !crate::platform::is_within(boundary, &child) {
+                    continue;
+                }
+            }
+
+            let is_dir = entry.file_type().is_ok_and(|file_type| file_type.is_dir());
+            out.push(
+                JunkItem::new(
+                    &child,
+                    item.category(),
+                    item.confidence(),
+                    format!(
+                        "contained in approved directory `{}`",
+                        item.path().display()
+                    ),
+                )
+                .with_size(entry.metadata().map_or(0, |metadata| metadata.len())),
+            );
+
+            if is_dir {
+                stack.push(child);
+            }
+        }
+    }
 }
 
 #[cfg(test)]
@@ -800,6 +896,101 @@ mod tests {
 
         assert_eq!(report.skipped(), 1);
         assert!(file.exists());
+
+        std::fs::remove_dir_all(&base).expect("cleanup");
+    }
+
+    #[test]
+    fn tree_planning_expands_approved_directories() {
+        let base = workspace("tree-expand");
+        let dir = base.join("junk-dir");
+        let nested = dir.join("nested");
+        let file = nested.join("data.tmp");
+        std::fs::create_dir_all(&nested).expect("create dirs");
+        std::fs::write(&file, b"12345").expect("write");
+
+        let mut approvals = Approvals::new();
+        approvals.approve(&dir);
+
+        // A plain plan cannot remove the non-empty directory.
+        let plain = CleaningPlan::plan(&[item(&dir)], &approvals).expect("plan");
+        assert_eq!(plain.len(), 1);
+        let report = plain.execute();
+        assert!(dir.exists());
+        assert_eq!(report.failures().len(), 1);
+
+        // Tree planning includes the contents, so the directory is removed.
+        let tree =
+            CleaningPlan::plan_tree_within(&[item(&dir)], &approvals, Some(&base)).expect("plan");
+        assert_eq!(tree.len(), 3, "dir + nested dir + file");
+
+        let report = tree.execute();
+        assert!(!dir.exists(), "the whole approved tree is removed");
+        assert_eq!(report.items_removed(), 3);
+        assert_eq!(report.failures().len(), 0);
+        assert_eq!(report.space_freed(), 5);
+
+        std::fs::remove_dir_all(&base).expect("cleanup");
+    }
+
+    #[test]
+    fn tree_planning_only_expands_approved_directories() {
+        let base = workspace("tree-approval");
+        let dir = base.join("junk-dir");
+        let file = dir.join("data.tmp");
+        std::fs::create_dir_all(&dir).expect("create dirs");
+        std::fs::write(&file, b"x").expect("write");
+
+        // Without approval nothing is planned or expanded.
+        let unapproved = CleaningPlan::plan_tree(&[item(&dir)], &Approvals::new()).expect("plan");
+        assert!(unapproved.is_empty());
+
+        // With approval, every operation stays inside the approved directory.
+        let mut approvals = Approvals::new();
+        approvals.approve(&dir);
+        let tree = CleaningPlan::plan_tree(&[item(&dir)], &approvals).expect("plan");
+        assert_eq!(tree.len(), 2);
+        assert!(
+            tree.operations()
+                .iter()
+                .all(|operation| operation.path.starts_with(&dir))
+        );
+
+        std::fs::remove_dir_all(&base).expect("cleanup");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn tree_planning_does_not_follow_symlinks() {
+        let base = workspace("tree-symlink");
+        let outside = base.join("outside");
+        let outside_file = outside.join("precious.txt");
+        std::fs::create_dir_all(&outside).expect("create outside");
+        std::fs::write(&outside_file, b"keep").expect("write");
+
+        let dir = base.join("junk-dir");
+        std::fs::create_dir_all(&dir).expect("create dir");
+        std::os::unix::fs::symlink(&outside, dir.join("link")).expect("create symlink");
+
+        let mut approvals = Approvals::new();
+        approvals.approve(&dir);
+
+        let tree = CleaningPlan::plan_tree(&[item(&dir)], &approvals).expect("plan");
+        assert!(
+            !tree
+                .operations()
+                .iter()
+                .any(|operation| operation.path == outside_file),
+            "the symlink target must not be planned"
+        );
+
+        let report = tree.execute();
+        assert!(outside_file.exists(), "the linked file is never deleted");
+        assert!(
+            !dir.exists(),
+            "the link is removed and the directory becomes empty"
+        );
+        assert_eq!(report.failures().len(), 0);
 
         std::fs::remove_dir_all(&base).expect("cleanup");
     }
