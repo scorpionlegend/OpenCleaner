@@ -12,6 +12,7 @@
 use crate::config::ScanConfig;
 use crate::detection::Detector;
 use crate::error::{Error, IoResultExt};
+use crate::exclusion::ExclusionSet;
 use crate::model::ScanResult;
 use crate::rules::FileMetadata;
 use std::collections::HashSet;
@@ -26,31 +27,25 @@ use std::path::{Path, PathBuf};
 pub struct Scanner {
     detector: Detector,
     config: ScanConfig,
-    /// Exclusion patterns, lowercased once at construction.
-    exclusion_patterns: Vec<String>,
+    exclusions: ExclusionSet,
 }
 
 impl Scanner {
     /// Create a scanner.
     pub fn new(detector: Detector, config: ScanConfig) -> Self {
-        let exclusion_patterns = config
-            .exclusion_rules
-            .iter()
-            .map(|pattern| pattern.to_lowercase())
-            .collect();
-
         Scanner {
+            exclusions: ExclusionSet::from_patterns(config.exclusion_rules.clone()),
             detector,
             config,
-            exclusion_patterns,
         }
     }
 
     /// Add path exclusion patterns (case-insensitive substrings).
     #[must_use]
     pub fn with_exclusions(mut self, exclusions: impl IntoIterator<Item = String>) -> Self {
-        self.exclusion_patterns
-            .extend(exclusions.into_iter().map(|pattern| pattern.to_lowercase()));
+        for pattern in exclusions {
+            self.exclusions.add_pattern(&pattern);
+        }
         self
     }
 
@@ -249,13 +244,9 @@ impl Scanner {
         }
     }
 
-    /// Whether the path matches an exclusion pattern.
+    /// Whether the path matches an exclusion rule.
     fn is_excluded(&self, path: &Path) -> bool {
-        let path = path.to_string_lossy().to_lowercase();
-
-        self.exclusion_patterns
-            .iter()
-            .any(|pattern| path.contains(pattern))
+        self.exclusions.is_excluded(path)
     }
 }
 
@@ -472,6 +463,24 @@ mod tests {
             .count();
         assert_eq!(matches, 1);
         assert_eq!(scanned.errors().len(), 0);
+
+        fs::remove_dir_all(&base).expect("cleanup");
+    }
+
+    #[test]
+    fn glob_exclusion_rules_are_supported() {
+        let base = workspace("glob-exclusion");
+        write(&base.join("session.tmp"), b"x");
+        write(&base.join("app.log"), b"x");
+
+        let config = ScanConfig {
+            exclusion_rules: vec!["*.tmp".to_string()],
+            ..ScanConfig::default()
+        };
+        let scanned = scanner(config).scan(&base).expect("scan");
+
+        assert!(!contains(&scanned, "session.tmp"));
+        assert!(contains(&scanned, "app.log"));
 
         fs::remove_dir_all(&base).expect("cleanup");
     }

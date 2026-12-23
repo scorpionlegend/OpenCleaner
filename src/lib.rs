@@ -55,6 +55,7 @@
 //! ├── diagnostics  logging/diagnostics records, sinks and the diag! macro
 //! ├── engine       engine state, builder and runtime configuration
 //! ├── error        error type, Result alias and I/O context helper
+//! ├── exclusion    exclusion rules (substring, component, extension, glob)
 //! ├── model        shared data structures (junk items, scan and clean results)
 //! ├── platform     OS abstraction: windows, linux, macos
 //! ├── plugins      native plugin API, loader and registry
@@ -101,6 +102,7 @@ pub mod detection;
 pub mod diagnostics;
 pub mod engine;
 pub mod error;
+pub mod exclusion;
 pub mod model;
 pub mod platform;
 pub mod plugins;
@@ -111,6 +113,7 @@ pub use config::*;
 pub use detection::*;
 pub use engine::*;
 pub use error::{Error, IoResultExt, Result};
+pub use exclusion::*;
 pub use model::*;
 pub use platform::*;
 pub use rules::*;
